@@ -17,7 +17,12 @@ from typing import Any, Awaitable, Callable
 
 from PIL import Image, ImageDraw
 
-from ..actions.bash_tool import parse_bash_directive, run_safe_bash
+from ..actions.bash_tool import (
+    BashExecResult,
+    parse_bash_directive,
+    regular_desktop_slow_bash_reason,
+    run_safe_bash,
+)
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -162,6 +167,12 @@ def _route_policy_block(route: RouteDecision) -> str:
             "If task_domain is ask_clarification, emit only one concise `say` question about the missing intent or target and `done`; do not act. "
             "That internal clarification gate is not an OS permission error: never tell the user macOS/system permissions are missing unless the runtime permission status explicitly says false. "
         )
+    gui_guard = ""
+    if route.task_domain == "regular_desktop":
+        gui_guard = (
+            "For a GUI app task, use native fast executor verbs (open_app, click, hotkey, type, scroll, wait). "
+            "Slow run_bash GUI automation such as osascript/System Events/screencapture is runtime-blocked. "
+        )
     return (
         "\n[SEMANTIC ROUTE — runtime enforced]\n"
         f"task_domain: {route.task_domain}\n"
@@ -174,6 +185,7 @@ def _route_policy_block(route: RouteDecision) -> str:
         f"reason: {route.reason}\n"
         "Follow this route. "
         + clarification_guard
+        + gui_guard
         + "If in_app_canvas_draw, use only the target app's real drawing tools; overlay commands are runtime-blocked."
     )
 
@@ -219,6 +231,12 @@ def _route_verification_policy(route: RouteDecision, *, real_canvas_input_ok: bo
     if route.task_domain == "protected_manual":
         return (
             "This is a protected/manual task. Synthetic input is forbidden; only observation, safe opening and a manual handoff message are valid."
+        )
+    if route.task_domain == "regular_desktop":
+        return (
+            "This is a native GUI desktop task. Use fast executor verbs such as open_app, click, hotkey, type, scroll and wait. "
+            "Never use run_bash for app GUI control, including osascript, System Events, screencapture, CoreGraphics or Quartz; those commands are runtime-blocked. "
+            "If the target window is genuinely not visible or controllable through native actions, stop and tell the user what is blocking instead of looping on shell diagnostics."
         )
     if route.task_domain == "ask_clarification":
         return (
@@ -1290,6 +1308,8 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
         early_partial: bool = False,
     ) -> dict[str, Any]:
+        """运行一轮完整目标：输入语音/文本与主动看屏标志，返回状态、步骤、路由和上下文；
+        会调用模型与执行器、写历史并发事件，直到完成、暂停、停止或达到步数上限。"""
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
@@ -2137,6 +2157,15 @@ class SkyDiveRuntime:
                             )
                             else None
                         )
+                        gui_shell_block = (
+                            regular_desktop_slow_bash_reason(bash_cmd)
+                            if (
+                                bash_cmd
+                                and route_decision is not None
+                                and route_decision.task_domain == "regular_desktop"
+                            )
+                            else None
+                        )
                         if recall_req is None and bash_cmd is None:
                             if (
                                 not bash_route_allowed
@@ -2192,11 +2221,22 @@ class SkyDiveRuntime:
                         else:
                             assert bash_cmd is not None
                             await self._emit("bash.started", step=step, command=bash_cmd)
-                            bash_res = await run_safe_bash(
-                                bash_cmd,
-                                cwd=self.history.session_dir,
-                                timeout_s=self.cfg.agent.slow_bash_timeout_s,
-                            )
+                            if gui_shell_block:
+                                bash_res = BashExecResult(
+                                    command=bash_cmd,
+                                    exit_code=-1,
+                                    stdout="",
+                                    stderr=gui_shell_block,
+                                    elapsed_ms=0.0,
+                                    blocked=True,
+                                    block_reason=gui_shell_block,
+                                )
+                            else:
+                                bash_res = await run_safe_bash(
+                                    bash_cmd,
+                                    cwd=self.history.session_dir,
+                                    timeout_s=self.cfg.agent.slow_bash_timeout_s,
+                                )
                             self.history.log_bash(
                                 bash_res.command,
                                 exit_code=bash_res.exit_code,
@@ -2244,6 +2284,22 @@ class SkyDiveRuntime:
                             elapsed_ms=report.elapsed_ms,
                             reasoning_preview=report.reasoning_content,
                         )
+                        if (
+                            gui_shell_block
+                            and decision.should_continue
+                            and parse_bash_directive(decision.next_action_plan) is not None
+                        ):
+                            decision = ReflectionDecision(
+                                task_completed=False,
+                                should_continue=True,
+                                next_action_plan=(
+                                    "GUI shell control was blocked. Do not use run_bash for desktop apps. "
+                                    "Use only native fast executor actions such as open_app, click, hotkey, type, scroll and wait. "
+                                    "Inspect the latest screenshot, execute the next concrete GUI action, or tell the user if the target window is unavailable."
+                                ),
+                            )
+                            self._last_reflection = decision
+                            break
                 finally:
                     think_stop.set()
                     think_recorder.cancel()
@@ -2321,6 +2377,29 @@ class SkyDiveRuntime:
                     final_status = "paused"
                     break
                 active_plan = decision.next_action_plan
+
+            # 对真实用户任务，暂停或耗尽步数时明确告知未完成，绝不以静默状态结束。
+            if (
+                final_status in {"paused", "max_steps"}
+                and not proactive_watch
+                and not early_partial
+                and not instant_clear
+                and not self._cancel_event.is_set()
+            ):
+                notice_text = "这一轮没有完成目标，已停止继续尝试，避免继续误操作。"
+                notice_raw = f'say "{notice_text}"'
+                notice_cmd = ActionCommand(
+                    verb="say",
+                    args={"text": notice_text},
+                    raw=notice_raw,
+                )
+                await self._emit("assistant.reply", step=step, text=notice_text)
+                if self.cfg.agent.semantic_routing:
+                    self._remember_dialogue_turn("assistant", notice_text)
+                await self._emit("action.emit", step=step, raw=notice_raw, verb="say", args=notice_cmd.args)
+                notice_res = await self.executor.execute(notice_cmd, self._latest_frame)
+                await self._emit("action.result", step=step, **notice_res.to_dict())
+                self.history.log_actions(step, notice_raw, [notice_res])
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":

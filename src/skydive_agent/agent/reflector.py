@@ -150,6 +150,7 @@ class PostActionReflector:
             frame=post_action_frame,
             extra_frames=None,
             tag_prefix=f"reflect_step_{step}",
+            require_verification_fields=bool(verification_policy.strip()),
         )
 
     async def evaluate_with_recall(
@@ -195,6 +196,7 @@ class PostActionReflector:
             frame=primary,
             extra_frames=extras,
             tag_prefix=f"reflect_recall_{recall_index}_step_{step}",
+            require_verification_fields=bool(verification_policy.strip()),
         )
 
     async def evaluate_with_bash(
@@ -208,6 +210,18 @@ class PostActionReflector:
         verification_policy: str = "",
     ) -> ReflectionReport:
         """把受控 bash 结果送回慢模型，并保留当前路由验证策略；仅追加记忆与返回决策，不修改系统。"""
+        gui_blocked = "gui_control_via_shell" in str(bash_result.block_reason or "")
+        blocked_note = ""
+        if bash_result.blocked:
+            blocked_note = (
+                "\nThe shell command was blocked by the runtime. Do not retry the same shell path. "
+                + (
+                    "GUI shell control was blocked: use only native fast executor verbs "
+                    "(open_app, click, hotkey, type, scroll, wait) for the target app, or tell the user if its window is unavailable. "
+                    if gui_blocked
+                    else "Choose a safe alternative or ask the user. "
+                )
+            )
         verification_block = (
             f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n"
             "When verification is required, also return boolean `canvas_verified`, boolean `save_verified`, "
@@ -221,10 +235,15 @@ class PostActionReflector:
             f"Goal: {goal}\n"
             f"[BASH TOOL RESULT]\n"
             f"{bash_result.format_text()}\n"
+            f"{blocked_note}"
             f"{verification_block}"
-            "Use the command result above to decide whether the goal is now complete, invoke another `run_bash ...` / `recall_history ...`, "
-            "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
-            "Return strict JSON with required keys: task_completed, should_continue, next_action_plan"
+            "Use the command result above to decide whether the goal is now complete, "
+            + (
+                "then provide the next concrete native GUI action plan for the fast executor. "
+                if gui_blocked
+                else "invoke another `run_bash ...` / `recall_history ...`, or provide the next concrete action plan. "
+            )
+            + "Return strict JSON with required keys: task_completed, should_continue, next_action_plan"
             + (
                 ", plus canvas_verified, save_verified, verification_note when route verification is present."
                 if verification_policy.strip()
@@ -237,6 +256,7 @@ class PostActionReflector:
             frame=None,
             extra_frames=None,
             tag_prefix=f"reflect_bash_{tool_index}_step_{step}",
+            require_verification_fields=bool(verification_policy.strip()),
         )
 
     async def cleanup_proactive_state(
@@ -285,7 +305,10 @@ class PostActionReflector:
         frame: ScreenFrame | None,
         extra_frames: list[ScreenFrame] | None,
         tag_prefix: str,
+        require_verification_fields: bool = False,
     ) -> ReflectionReport:
+        """执行一轮慢思考验收：追加提示、调用模型并解析严格 JSON，返回 ReflectionReport；
+        会修改共享记忆并可能在一次格式纠正后二次调用模型，非空坏 JSON 最多重试一次。"""
         # Append directly onto the shared multi-turn memory -> 100% prefix hit with the preceding call!
         evicted = memory.append_user(
             prompt,
@@ -309,6 +332,7 @@ class PostActionReflector:
             raise
         memory.record_usage(res.usage)
 
+        parse_error: Exception | None = None
         try:
             decision = parse_reflection_json(res.content)
         except Exception as exc:
@@ -319,11 +343,70 @@ class PostActionReflector:
                     next_action_plan="Inspect the latest live screenshot directly and execute the immediate next action now.",
                 )
             else:
+                parse_error = exc
+
+        if parse_error is not None:
+            # 非空坏 JSON 常见于模型把推理混入输出；保留原回复并只做一次格式纠正，避免任务无提示暂停。
+            memory.append_assistant(
+                res.content.strip() or "(empty invalid reflection)",
+                tag=f"{tag_prefix}_invalid_reply",
+            )
+            verification_fields = (
+                ", plus boolean canvas_verified, boolean save_verified, and string verification_note"
+                if require_verification_fields
+                else ""
+            )
+            repair_prompt = (
+                "[REFLECTION FORMAT CORRECTION]\n"
+                f"Your previous response was not valid strict JSON: {parse_error}. "
+                "Do not include reasoning, markdown fences, prose, or extra text. "
+                "Return exactly one JSON object now with boolean task_completed, boolean should_continue, "
+                f"and string next_action_plan{verification_fields}."
+            )
+            evicted = memory.append_user(
+                repair_prompt,
+                frame=None,
+                tag=f"{tag_prefix}_format_repair",
+            ) or evicted
+            messages = memory.messages()
+            try:
+                res_retry: LLMCallResult = await self.llm.reflect_low_thinking(messages)
+            except BaseException:
+                interrupted_json = json.dumps(
+                    {
+                        "task_completed": False,
+                        "should_continue": False,
+                        "next_action_plan": "interrupted by user",
+                    }
+                )
+                memory.append_assistant(interrupted_json, tag=f"{tag_prefix}_interrupted")
+                raise
+            memory.record_usage(res_retry.usage)
+            try:
+                decision = parse_reflection_json(res_retry.content)
+            except Exception as retry_exc:
                 decision = ReflectionDecision(
                     task_completed=False,
                     should_continue=False,
-                    next_action_plan=f"invalid reflection JSON: {exc}",
+                    next_action_plan=f"invalid reflection JSON after one format correction: {retry_exc}",
                 )
+            reply_to_store = res_retry.content.strip() or decision.model_dump_json()
+            memory.append_assistant(reply_to_store, tag=f"{tag_prefix}_reply")
+            combined_usage = dict(res.usage or {})
+            for key, value in (res_retry.usage or {}).items():
+                if isinstance(value, (int, float)) and isinstance(combined_usage.get(key), (int, float)):
+                    combined_usage[key] = combined_usage[key] + value
+                else:
+                    combined_usage[key] = value
+            return ReflectionReport(
+                decision=decision,
+                raw_content=reply_to_store,
+                reasoning_content=res_retry.reasoning_content,
+                elapsed_ms=res.elapsed_ms + res_retry.elapsed_ms,
+                usage=combined_usage,
+                messages_sent=len(messages),
+                evicted_before_call=evicted,
+            )
 
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
         reply_to_store = res.content.strip() or decision.model_dump_json()

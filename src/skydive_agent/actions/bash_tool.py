@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shlex
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,25 @@ _DANGEROUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:shutdown|reboot|halt|poweroff)\b", re.IGNORECASE), "system power command"),
     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"), "fork bomb"),
 )
+
+_READONLY_DIAGNOSTIC_COMMANDS = frozenset(
+    {
+        "cat",
+        "cut",
+        "echo",
+        "file",
+        "grep",
+        "head",
+        "ls",
+        "pwd",
+        "printf",
+        "rg",
+        "stat",
+        "tail",
+        "wc",
+    }
+)
+_SHELL_OPERATOR_CHARS = frozenset(";&|<>()")
 
 
 @dataclass
@@ -79,6 +99,42 @@ def check_bash_safety(command: str) -> str | None:
     for pat, reason in _DANGEROUS_PATTERNS:
         if pat.search(command):
             return reason
+    return None
+
+
+def regular_desktop_slow_bash_reason(command: str) -> str | None:
+    """校验 regular_desktop 慢思考 shell 白名单；仅放行无控制符的本地只读诊断，返回阻断原因或 None，不执行命令。"""
+    text = str(command or "").strip()
+    prefix = "gui_control_via_shell: "
+    if not text:
+        return prefix + "empty command is not allowed"
+    if "\n" in text or "\r" in text:
+        return prefix + "multi-line shell scripts are not allowed for GUI desktop tasks"
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return prefix + "unparseable shell syntax is not allowed"
+    if not tokens:
+        return prefix + "empty command is not allowed"
+    executable = tokens[0]
+    if "/" in executable or executable.lower() not in _READONLY_DIAGNOSTIC_COMMANDS:
+        return (
+            prefix
+            + f"`{executable}` is not in the read-only diagnostic allowlist; use native GUI actions for desktop apps"
+        )
+    for token in tokens[1:]:
+        if token and all(ch in _SHELL_OPERATOR_CHARS for ch in token):
+            return prefix + "shell operators, pipes and redirection are not allowed"
+        if "`" in token or "$(" in token or "${" in token:
+            return prefix + "command substitution is not allowed"
+    if executable.lower() == "rg" and any(token.startswith("--pre") for token in tokens[1:]):
+        return prefix + "ripgrep preprocessors are not allowed"
+    if executable.lower() == "tail" and any(
+        token in {"-f", "-F", "--follow"} or token.startswith("--follow=") for token in tokens[1:]
+    ):
+        return prefix + "following files is not allowed"
     return None
 
 

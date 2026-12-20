@@ -337,3 +337,20 @@ def test_multiline_dsml_and_flower_instant_clear():
     for phrase in ("清除这朵花。", "帮我擦掉这幅画", "清掉画笔"):
         c = match_instant_clear(phrase)
         assert c is not None and c.verb == "clear", f"Expected instant clear for {phrase!r}"
+
+
+def test_multiline_dsml_accepts_double_bar_model_tokens():
+    """真实模型可能输出双竖线 DSML；输入 wait 调用，输出必须规范化为可执行 wait 命令。"""
+    from skydive_agent.actions.parser import LineActionParser
+
+    p = LineActionParser()
+    xml = (
+        "<｜｜DSML｜｜ calls>\n"
+        '<｜｜DSML｜｜ invoke name="wait">\n'
+        '<｜｜DSML｜｜ parameter name="time" string="false">800</｜｜DSML｜｜ parameter>\n'
+        "</｜｜DSML｜｜ invoke>\n"
+        "</｜｜DSML｜｜ calls>\n"
+    )
+    cmds = p.feed(xml) + p.flush()
+    assert len(cmds) == 1
+    assert cmds[0].verb == "wait" and cmds[0].args["ms"] == 800

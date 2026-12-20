@@ -10,8 +10,8 @@ from ..types import ActionCommand
 
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
-_DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
-_DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
+_DSML_INVOKE_RE = re.compile(r'^<[｜|]+DSML[｜|]+\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
+_DSML_CLOSE_RE = re.compile(r"</?[｜|]+DSML[｜|]+[^>]*>")
 
 
 _OVERLAY_ALIASES = {
@@ -53,8 +53,9 @@ def _parse_xy(raw_x: str, raw_y: str) -> tuple[int, int]:
 
 
 def _clean_line(raw: str) -> str:
+    """清理单行模型输出的列表前缀、DSML 标记与弯引号；输入原始行，返回规范化行文本且无副作用。"""
     s = raw.strip()
-    if "<｜DSML｜" in s or "<|DSML|" in s:
+    if "DSML" in s and "<" in s:
         s = _DSML_INVOKE_RE.sub(r"\1 ", s)
         s = _DSML_CLOSE_RE.sub("", s).strip()
     for a, b in (("“", '"'), ("”", '"'), ("„", '"'), ("‘", "'"), ("’", "'")):
@@ -346,11 +347,11 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
 
 
 _DSML_BLOCK_INVOKE_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</[｜|]DSML[｜|]\s*invoke\s*>',
+    r'<[｜|]+DSML[｜|]+\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</[｜|]+DSML[｜|]+\s*invoke\s*>',
     re.DOTALL,
 )
 _DSML_PARAM_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+    r'<[｜|]+DSML[｜|]+\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]+DSML[｜|]+\s*parameter\s*>',
     re.DOTALL,
 )
 
