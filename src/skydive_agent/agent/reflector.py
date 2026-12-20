@@ -117,7 +117,13 @@ class PostActionReflector:
         else:
             bounds_note = ""
         loop_block = f"\nWARNING: {loop_note}\n" if loop_note else "\n"
-        verification_block = f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n" if verification_policy.strip() else "\n"
+        verification_block = (
+            f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n"
+            "When verification is required, also return boolean `canvas_verified`, boolean `save_verified`, "
+            "and a short `verification_note`; never set them true without screenshot/action evidence.\n"
+            if verification_policy.strip()
+            else "\n"
+        )
         reflect_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
@@ -131,7 +137,12 @@ class PostActionReflector:
             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
             "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
             "Otherwise write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step). "
-            "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+            "Return strict JSON with required keys: task_completed, should_continue, next_action_plan"
+            + (
+                ", plus canvas_verified, save_verified, verification_note when route verification is present."
+                if verification_policy.strip()
+                else "."
+            )
         )
         return await self._run_reflect_turn(
             prompt=reflect_prompt,
@@ -153,7 +164,13 @@ class PostActionReflector:
         verification_policy: str = "",
     ) -> ReflectionReport:
         """把历史回忆与截图送回慢模型，并保留当前路由的验证策略；仅生成下一决策，不执行动作。"""
-        verification_block = f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n" if verification_policy.strip() else "\n"
+        verification_block = (
+            f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n"
+            "When verification is required, also return boolean `canvas_verified`, boolean `save_verified`, "
+            "and a short `verification_note`; never set them true without screenshot/action evidence.\n"
+            if verification_policy.strip()
+            else "\n"
+        )
         recall_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
@@ -163,7 +180,12 @@ class PostActionReflector:
             f"{verification_block}"
             "Use the recalled operations and attached historical screenshots above to decide the actual task status, "
             "run another `recall_history ...` / `run_bash ...` if needed, or emit a concrete next_action_plan. "
-            "Keep reasoning concise and emit strict JSON immediately with exact keys: task_completed, should_continue, next_action_plan."
+            "Keep reasoning concise and emit strict JSON immediately with required keys: task_completed, should_continue, next_action_plan"
+            + (
+                ", plus canvas_verified, save_verified, verification_note when route verification is present."
+                if verification_policy.strip()
+                else "."
+            )
         )
         primary = recalled.frames[0] if recalled.frames else None
         extras = recalled.frames[1:] if len(recalled.frames) > 1 else None
@@ -186,7 +208,13 @@ class PostActionReflector:
         verification_policy: str = "",
     ) -> ReflectionReport:
         """把受控 bash 结果送回慢模型，并保留当前路由验证策略；仅追加记忆与返回决策，不修改系统。"""
-        verification_block = f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n" if verification_policy.strip() else "\n"
+        verification_block = (
+            f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n"
+            "When verification is required, also return boolean `canvas_verified`, boolean `save_verified`, "
+            "and a short `verification_note`; never set them true without screenshot/action evidence.\n"
+            if verification_policy.strip()
+            else "\n"
+        )
         bash_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
@@ -196,7 +224,12 @@ class PostActionReflector:
             f"{verification_block}"
             "Use the command result above to decide whether the goal is now complete, invoke another `run_bash ...` / `recall_history ...`, "
             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
-            "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+            "Return strict JSON with required keys: task_completed, should_continue, next_action_plan"
+            + (
+                ", plus canvas_verified, save_verified, verification_note when route verification is present."
+                if verification_policy.strip()
+                else "."
+            )
         )
         return await self._run_reflect_turn(
             prompt=bash_prompt,

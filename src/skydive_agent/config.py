@@ -184,6 +184,7 @@ class AgentConfig:
     semantic_routing: bool = True
     routing_confidence_threshold: float = 0.72
     routing_max_tokens: int = 512
+    routing_timeout_s: float = 8.0
     # 跨会话记录 App 的通用操作经验（不保存聊天正文、截图或密钥）。
     app_memory_enabled: bool = True
     # Slow-model memory recall & controlled bash tool loop

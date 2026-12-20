@@ -43,6 +43,7 @@ from .prompts import SHARED_SYSTEM_PROMPT
 from .reflector import PostActionReflector
 from .router import (
     CLARIFICATION_VERBS,
+    GLOBAL_COMMAND_VERBS,
     IN_APP_DRAWING_VERBS,
     IntentRouter,
     RouteDecision,
@@ -235,6 +236,43 @@ def _route_verification_policy(route: RouteDecision, *, real_canvas_input_ok: bo
     return ""
 
 
+def _enforce_route_completion(
+    route: RouteDecision | None,
+    decision: ReflectionDecision,
+    *,
+    gesture_completed: bool,
+) -> ReflectionDecision:
+    """对带验证要求的语义路由执行完成门禁；输入路由、反思决策与真实手势证据，
+    输出原决策或拒绝完成的纠正计划，不修改外部状态。"""
+    if route is None or not decision.task_completed:
+        return decision
+    if route.task_domain != "in_app_canvas_draw" or not (IN_APP_DRAWING_VERBS & route.allowed_verbs):
+        return decision
+    problems: list[str] = []
+    if not gesture_completed:
+        problems.append("no completed real in-app drawing gesture (stroke/drag/circle/ellipse or paired mouse_down+mouse_up)")
+    if decision.canvas_verified is not True:
+        problems.append("slow visual verification did not confirm real marks inside the target app canvas")
+    if route.requires_save_verification and decision.save_verified is not True:
+        problems.append("save/persistence verification is missing")
+    if not problems:
+        return decision
+    return ReflectionDecision(
+        task_completed=False,
+        should_continue=True,
+        next_action_plan=(
+            "Completion rejected: "
+            + "; ".join(problems)
+            + ". Continue using the target app's own brush/canvas inputs, then visually verify; "
+            "return canvas_verified=true only with visible real canvas marks, and save_verified=true "
+            "only after an evidenced save/persistence step."
+        ),
+        canvas_verified=decision.canvas_verified,
+        save_verified=decision.save_verified,
+        verification_note="; ".join(problems),
+    )
+
+
 class SkyDiveRuntime:
     def __init__(
         self,
@@ -280,6 +318,8 @@ class SkyDiveRuntime:
             self.llm,
             confidence_threshold=self.cfg.agent.routing_confidence_threshold,
             app_memory=self.app_memory,
+            max_tokens=self.cfg.agent.routing_max_tokens,
+            timeout_s=self.cfg.agent.routing_timeout_s,
         )
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
@@ -495,6 +535,8 @@ class SkyDiveRuntime:
             "dry_run": self.cfg.agent.dry_run,
             "auto_capture_screen": self.cfg.agent.auto_capture_screen,
             "semantic_routing": bool(self.cfg.agent.semantic_routing),
+            "routing_confidence_threshold": float(self.cfg.agent.routing_confidence_threshold),
+            "routing_timeout_s": float(self.cfg.agent.routing_timeout_s),
             "app_memory_enabled": bool(self.app_memory is not None),
             "device_target": normalize_device_target(self.cfg.agent.device_target),
             "executor": type(self.executor).__name__,
@@ -570,6 +612,25 @@ class SkyDiveRuntime:
             context_summary="; ".join(context_parts),
             available_capabilities=self._routing_capabilities(),
         )
+        if (
+            decision.needs_confirmation
+            and decision.task_domain not in {"ask_clarification", "protected_manual"}
+        ):
+            decision = RouteDecision(
+                task_domain=decision.task_domain,
+                target_app=decision.target_app,
+                confidence=decision.confidence,
+                needs_confirmation=True,
+                allowed_verbs=CLARIFICATION_VERBS,
+                forbidden_verbs=frozenset(GLOBAL_COMMAND_VERBS - CLARIFICATION_VERBS),
+                requires_canvas_verification=decision.requires_canvas_verification,
+                requires_save_verification=decision.requires_save_verification,
+                reason=(
+                    f"{decision.reason.rstrip('。；; ')}；路由要求确认，运行时仅允许澄清/回复，"
+                    "确认前禁止执行 GUI 输入或绘图动作。"
+                ),
+                source=f"{decision.source}+confirmation_gate",
+            )
         self._active_route = decision
         self._route_frontmost_app = frontmost
         await self._emit(
@@ -597,26 +658,50 @@ class SkyDiveRuntime:
         """把一次路由的通用成败与画布验证结论写入跨会话记忆；不保存目标正文、截图或凭据。"""
         if route is None or self.app_memory is None:
             return
-        app_name = (route.target_app or self._route_frontmost_app or "").strip()
+        if self.cfg.agent.dry_run:
+            return
+        app_pattern = re.compile(r"^[0-9A-Za-z\u4e00-\u9fff .+&()_-]{1,64}$")
+        app_name = ""
+        for candidate in (route.target_app, self._route_frontmost_app):
+            cleaned = str(candidate or "").strip()
+            if app_pattern.fullmatch(cleaned):
+                app_name = cleaned
+                break
         if not app_name:
             return
         successful_actions: list[str] = []
+        attempted_mutation = False
+        real_mutation_succeeded = False
         for step in steps:
             for action in step.get("actions", []) or []:
-                if isinstance(action, dict) and action.get("ok") and action.get("verb"):
-                    verb = str(action["verb"]).lower()
-                    if verb not in {"say", "wait", "done", "noop"}:
-                        successful_actions.append(verb)
+                if not isinstance(action, dict) or not action.get("verb"):
+                    continue
+                verb = str(action["verb"]).lower()
+                if verb in {"say", "wait", "done", "noop"}:
+                    continue
+                attempted_mutation = True
+                if action.get("ok") and not action.get("simulated"):
+                    real_mutation_succeeded = True
+                    successful_actions.append(verb)
+        if attempted_mutation and not real_mutation_succeeded:
+            # 纯模拟/失败动作不能写成真实操作经验，避免污染后续路由。
+            return
         success = final_status == "completed"
         self.app_memory.record_route(
             app_name=app_name,
             task_domain=route.task_domain,
             success=success,
             actions=successful_actions,
-            reason=route.reason,
+            reason=f"semantic_route outcome={final_status}",
         )
         if route.task_domain == "in_app_canvas_draw":
-            used_real = any(verb in IN_APP_DRAWING_VERBS for verb in successful_actions)
+            used_real = any(
+                verb in {"stroke", "drag", "circle", "ellipse"}
+                for verb in successful_actions
+            ) or (
+                "mouse_down" in successful_actions
+                and "mouse_up" in successful_actions
+            )
             self.app_memory.record_canvas_verification(
                 app_name=app_name,
                 passed=success and used_real,
@@ -933,6 +1018,10 @@ class SkyDiveRuntime:
         text = partial_text.strip()
         if not self.cfg.agent.early_action_on_partial or not text:
             return {"status": "skipped", "reason": "disabled_or_empty"}
+        if self.cfg.agent.semantic_routing and callable(getattr(self.llm, "complete_json", None)):
+            # 语义路由开启时不从未完成的语音片段猜动作；等 final utterance 做一次视觉语义路由，
+            # 避免“在 Freeform 里……”这类半句话被关键词或旧 speculative 路径误判为浮层。
+            return {"status": "deferred_for_semantic_routing", "partial": text}
 
         # 1. Immediate overlay clear or app/site open.
         instant_cmd = match_instant_partial_prep(text) if allow_instant_match else None
@@ -1270,7 +1359,7 @@ class SkyDiveRuntime:
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
-        canvas_drawing_state = {"real_input_ok": False}
+        canvas_drawing_state = {"gesture_completed": False, "mouse_down_seen": False}
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1547,7 +1636,7 @@ class SkyDiveRuntime:
                             and route_decision.requires_canvas_verification
                             and route_decision.task_domain == "in_app_canvas_draw"
                             and bool(IN_APP_DRAWING_VERBS & route_decision.allowed_verbs)
-                            and not canvas_drawing_state["real_input_ok"]
+                            and not canvas_drawing_state["gesture_completed"]
                         ):
                             blocked_command_error = (
                                 "canvas_verification_required: no successful real in-app drawing input has executed. "
@@ -1600,8 +1689,14 @@ class SkyDiveRuntime:
                             and route_decision is not None
                             and route_decision.task_domain == "in_app_canvas_draw"
                             and command_verb in IN_APP_DRAWING_VERBS
+                            and (not res.simulated or self.cfg.agent.dry_run)
                         ):
-                            canvas_drawing_state["real_input_ok"] = True
+                            if command_verb in {"stroke", "drag", "circle", "ellipse"}:
+                                canvas_drawing_state["gesture_completed"] = True
+                            elif command_verb == "mouse_down":
+                                canvas_drawing_state["mouse_down_seen"] = True
+                            elif command_verb == "mouse_up" and canvas_drawing_state["mouse_down_seen"]:
+                                canvas_drawing_state["gesture_completed"] = True
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1960,7 +2055,7 @@ class SkyDiveRuntime:
                         verification_policy=(
                             _route_verification_policy(
                                 route_decision,
-                                real_canvas_input_ok=bool(canvas_drawing_state["real_input_ok"]),
+                                real_canvas_input_ok=bool(canvas_drawing_state["gesture_completed"]),
                             )
                             if route_decision is not None
                             else ""
@@ -1975,7 +2070,11 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
 
-                    decision = report.decision
+                    decision = _enforce_route_completion(
+                        route_decision,
+                        report.decision,
+                        gesture_completed=bool(canvas_drawing_state["gesture_completed"]),
+                    )
                     self._last_reflection = decision
                     self.history.log_reflection(
                         step,
@@ -1990,12 +2089,37 @@ class SkyDiveRuntime:
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
                     while decision.should_continue and tool_rounds < max_tool_rounds:
                         recall_req = parse_recall_directive(decision.next_action_plan)
+                        bash_route_allowed = (
+                            route_decision is None
+                            or (
+                                route_decision.task_domain == "regular_desktop"
+                                and not route_decision.needs_confirmation
+                                and "click" in route_decision.allowed_verbs
+                            )
+                        )
                         bash_cmd = (
                             parse_bash_directive(decision.next_action_plan)
-                            if (recall_req is None and self.cfg.agent.allow_slow_bash)
+                            if (
+                                recall_req is None
+                                and self.cfg.agent.allow_slow_bash
+                                and bash_route_allowed
+                            )
                             else None
                         )
                         if recall_req is None and bash_cmd is None:
+                            if (
+                                not bash_route_allowed
+                                and parse_bash_directive(decision.next_action_plan) is not None
+                            ):
+                                decision = ReflectionDecision(
+                                    task_completed=False,
+                                    should_continue=True,
+                                    next_action_plan=(
+                                        "run_bash is blocked by the current semantic route. "
+                                        "Use only commands allowed by the route or ask the user for clarification."
+                                    ),
+                                )
+                                self._last_reflection = decision
                             break
                         tool_rounds += 1
                         if recall_req is not None:
@@ -2028,7 +2152,7 @@ class SkyDiveRuntime:
                                 verification_policy=(
                                     _route_verification_policy(
                                         route_decision,
-                                        real_canvas_input_ok=bool(canvas_drawing_state["real_input_ok"]),
+                                        real_canvas_input_ok=bool(canvas_drawing_state["gesture_completed"]),
                                     )
                                     if route_decision is not None
                                     else ""
@@ -2068,7 +2192,7 @@ class SkyDiveRuntime:
                                 verification_policy=(
                                     _route_verification_policy(
                                         route_decision,
-                                        real_canvas_input_ok=bool(canvas_drawing_state["real_input_ok"]),
+                                        real_canvas_input_ok=bool(canvas_drawing_state["gesture_completed"]),
                                     )
                                     if route_decision is not None
                                     else ""
@@ -2077,7 +2201,11 @@ class SkyDiveRuntime:
                         if report.evicted_before_call:
                             st = self.memory.stats()
                             self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
-                        decision = report.decision
+                        decision = _enforce_route_completion(
+                            route_decision,
+                            report.decision,
+                            gesture_completed=bool(canvas_drawing_state["gesture_completed"]),
+                        )
                         self._last_reflection = decision
                         self.history.log_reflection(
                             step,

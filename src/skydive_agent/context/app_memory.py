@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -142,6 +143,8 @@ def _clean_app_name(raw: Any) -> str:
         return ""
     cleaned = _clean_text(raw, _MAX_APP_NAME_CHARS)
     if cleaned.casefold() in _UNKNOWN_APP_VALUES:
+        return ""
+    if not re.fullmatch(r"[0-9A-Za-z\u4e00-\u9fff .+&()_-]{1,64}", cleaned):
         return ""
     return cleaned
 
@@ -312,9 +315,8 @@ def _normalize_canvas_stats(raw: Any) -> dict[str, Any]:
         stats[key] = raw.get(key) if isinstance(raw.get(key), bool) else None
     for key in ("last_success_at", "last_failure_at", "last_at"):
         stats[key] = _safe_nonnegative_float(raw.get(key))
-    stats["last_evidence"] = _clean_text(
-        raw.get("last_evidence"), _MAX_EVIDENCE_CHARS
-    )
+    # 自由文本不进入长期记忆；旧版本遗留内容在下次规范写回时清除。
+    stats["last_evidence"] = ""
     return stats
 
 
@@ -347,7 +349,6 @@ def _normalize_route_entry(raw: Any) -> dict[str, Any] | None:
         "actions": actions,
         "count": count,
         "last_at": _safe_nonnegative_float(raw.get("last_at")),
-        "last_reason": _clean_text(raw.get("last_reason"), _MAX_REASON_CHARS),
     }
 
 
@@ -640,6 +641,41 @@ class AppOperationMemory:
         self._lock = _get_path_lock(self.path)
         self._state = _empty_state()
         self._dirty = not self._persist_enabled
+        self._scrub_legacy_free_text()
+
+    def _scrub_legacy_free_text(self) -> None:
+        """用途：升级旧版记忆文件时立即移除 reason/evidence 自由文本；输入无；
+        输出无；副作用：仅在确有遗留字段时原子重写记忆文件，边界：损坏或超大文件跳过。"""
+        if not self._persist_enabled:
+            return
+        try:
+            if not self.path.is_file() or self.path.stat().st_size > 8 * 1024 * 1024:
+                return
+        except OSError:
+            return
+        with self._write_transaction():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+                return
+            changed = False
+            apps = raw.get("apps") if isinstance(raw, dict) else None
+            if isinstance(apps, dict):
+                for app in apps.values():
+                    if not isinstance(app, dict):
+                        continue
+                    for item in app.get("route_stats", []) or []:
+                        if isinstance(item, dict) and "last_reason" in item:
+                            changed = True
+                    canvas = app.get("canvas_verification")
+                    if isinstance(canvas, dict) and canvas.get("last_evidence"):
+                        changed = True
+            if not changed:
+                return
+            normalized = _normalize_state(raw)
+            self._atomic_write_locked(normalized)
+            self._state = normalized
+            self._dirty = False
 
     def _load_state_locked(self) -> dict[str, Any]:
         """用途：在持锁状态下读取磁盘状态；输入无；输出为规范新字典；副作用：无；边界：损坏、缺失或不可读 JSON 安全回退为空状态。"""
@@ -654,6 +690,59 @@ class AppOperationMemory:
         except (json.JSONDecodeError, RecursionError, TypeError, ValueError):
             return _empty_state()
         return _normalize_state(raw)
+
+    @contextmanager
+    def _write_transaction(self):
+        """跨线程/跨进程串行化读改写事务；输入无，输出上下文；副作用：短暂创建锁文件；不可写时退化为进程内锁。"""
+        with self._lock:
+            if not self._persist_enabled:
+                yield
+                return
+            lock_path = self.path.with_name(self.path.name + ".lock")
+            handle = None
+            try:
+                handle = open(lock_path, "a+b")
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0, os.SEEK_END)
+                    if handle.tell() == 0:
+                        handle.write(b"\0")
+                        handle.flush()
+                    handle.seek(0)
+                    deadline = time.monotonic() + 5.0
+                    while True:
+                        try:
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.05)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                if handle is not None:
+                    handle.close()
+                raise
+            try:
+                yield
+            finally:
+                if handle is not None:
+                    try:
+                        if os.name == "nt":
+                            import msvcrt
+
+                            handle.seek(0)
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        handle.close()
 
     def _atomic_write_locked(self, state: dict[str, Any]) -> None:
         """用途：原子写入状态文件；输入为规范状态；输出无；副作用：写同目录临时文件、fsync 并 os.replace；边界：目录须已存在，失败时清理临时文件并保留原文件。"""
@@ -734,9 +823,10 @@ class AppOperationMemory:
         ok = bool(success)
         cleaned_actions = _clean_actions(actions)
         signature = _signature_for(cleaned_actions)
-        clean_reason = _clean_text(reason, _MAX_REASON_CHARS)
+        # reason 参数仅为接口兼容保留，不落盘，避免模型自由文本或用户内容进入长期记忆。
+        _ = reason
         now = time.time()
-        with self._lock:
+        with self._write_transaction():
             state = self._load_state_locked()
             apps = state["apps"]
             app_entry = _get_or_create_app_entry_locked(apps, name)
@@ -758,7 +848,6 @@ class AppOperationMemory:
                     "actions": cleaned_actions,
                     "count": 1,
                     "last_at": now,
-                    "last_reason": clean_reason,
                 }
             else:
                 entry = stats.pop(match_index)
@@ -767,7 +856,6 @@ class AppOperationMemory:
                 )
                 entry["actions"] = cleaned_actions
                 entry["last_at"] = now
-                entry["last_reason"] = clean_reason
             stats.append(entry)
             if len(stats) > _MAX_ROUTE_STATS:
                 del stats[:-_MAX_ROUTE_STATS]
@@ -812,9 +900,10 @@ class AppOperationMemory:
             if isinstance(persisted_after_reopen, bool)
             else None
         )
-        clean_evidence = _clean_text(evidence, _MAX_EVIDENCE_CHARS)
+        # evidence 参数仅为接口兼容保留；只记录结构化布尔统计，不持久化自由文本。
+        _ = evidence
         now = time.time()
-        with self._lock:
+        with self._write_transaction():
             state = self._load_state_locked()
             apps = state["apps"]
             app_entry = _get_or_create_app_entry_locked(apps, name)
@@ -872,7 +961,7 @@ class AppOperationMemory:
             canvas["last_used_real_brush"] = real_brush
             canvas["last_persisted_after_reopen"] = persisted
             canvas["last_at"] = now
-            canvas["last_evidence"] = clean_evidence
+            canvas["last_evidence"] = ""
             app_entry["last_used_at"] = now
             _add_recent_pattern(
                 app_entry["recent_patterns"],

@@ -22,8 +22,8 @@
    - 慢思考视觉验收收到路由专属策略：必须看见笔迹真正进入目标 App 画布；要求保存时需确认保存/持久化结果。
    - 真实画笔任务结束后把通用成败和验证结论写入 App 操作记忆；不保存聊天正文或截图。
 4. **`context/app_memory.py`**
-   - `runs/app_operation_memory.json` 原子写、权限 `0600`、并发锁、损坏恢复。
-   - 最多 30 个 App、每 App 20 条路由聚合、8 条最近模式；原因/证据截断并脱敏。
+   - `runs/app_operation_memory.json` 原子写、权限 `0600`、线程锁 + 跨进程文件锁、损坏恢复。
+   - 最多 30 个 App、每 App 20 条路由聚合、8 条最近模式；只保存 App 名、规范域、动作动词、布尔统计与时间，不保存模型自由文本 reason/evidence。
 5. **安全规则**
    - 个人微信精确匹配 `WeChat / 微信 / Weixin / com.tencent.xinWeChat`；仅允许打开、看屏、回复与结束，禁止合成输入。
    - `in_app_canvas_draw` 不允许静默退化到透明浮层；能力不足时撤销绘制命令并要求澄清。
@@ -37,22 +37,24 @@
 semantic_routing = true
 routing_confidence_threshold = 0.72
 routing_max_tokens = 512
+routing_timeout_s = 8.0
 app_memory_enabled = true
 ```
 
 ## 验证
 
-- 语义路由器：17 项通过（中文画小猫、英文 pen tool、overlay、微信精确保护、低置信度、无效 JSON、异常、多模态截图、能力缺失）。
-- App 操作记忆：11 项通过（原子写、权限、聚合、上限、去重、脱敏、损坏恢复、快照隔离）。
-- 运行时整合：3 项通过（语义路由驱动真实绘图/浮层拦截、低置信度 fail-closed、缺少辅助功能时禁止画笔）。
+- 语义路由器：18 项通过（中文画小猫、英文 pen tool、overlay、微信精确保护、低置信度、无效 JSON、异常/超时、token budget、多模态截图、能力缺失）。
+- App 操作记忆：15 项通过（原子写、权限、聚合、上限、去重、隐私零自由文本、4 进程并发不丢计数、Windows 锁偏移、旧文件隐私清理、损坏恢复、快照隔离）。
+- 运行时整合：10 项通过（语义路由驱动真实绘图/浮层拦截、低置信度 fail-closed、缺少辅助功能时禁止画笔、done/反思完成双重门禁、单个 mouse_down 不能冒充完整手势、确认门禁、slow bash 路由门禁、确认态 slow bash 阻断、语义模式 early partial 延后、模拟动作不写入真实记忆）。
 - `complete_json()` 控制面调用：通过非流式 strict JSON 与统计断言。
-- 相关专项合计：35 项通过。
-- 全量回归：**153 passed, 1 deselected**（仅排除仓库未附 Windows 打包产物的用例）。
+- 相关专项合计：55 项通过。
+- 全量回归命令：`PYTHONPATH=$PWD/src .venv/bin/pytest -q -k 'not test_compiled_windows_exe_pe64_headers_and_zero_secrets'`，结果 **165 passed, 1 deselected**（仅排除仓库未附 Windows 打包产物的用例）。
 - Python `compileall` 与 `git diff --check` 通过。
 
 ## 已知边界
 
 - 语义路由每个新的完整用户请求增加一次小型控制面 LLM 调用；任务内步骤复用同一路由，不逐动作重复调用。
-- 语音 partial 阶段不调用语义路由器，仍使用原有 early-safe 动词与微信/绘图硬安全门禁；final utterance 才执行完整语义路由。
+- 启用语义路由时，语音 partial 阶段不再从未完成语句推测执行动作，统一等 final utterance 做一次视觉语义路由；这会用少量首响延迟换取更安全的意图判断。
 - App 操作记忆只存通用经验与统计，不保存可复用的精确坐标；精确 UI 位置仍须每次从当前截图重新 grounding。
+- `canvas_verified/save_verified` 是慢思考视觉验收模型基于动作历史与新鲜截图给出的结构化证据；系统另以真实非模拟手势门禁防止零操作完成，但不是独立的像素级真值证明。
 - MCP 直连 `computer_action` 目前绕过 `SkyDiveRuntime` 路由层，属于独立工具入口边界。

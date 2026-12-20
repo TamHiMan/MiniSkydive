@@ -99,6 +99,25 @@ class _NeverCallLLM:
         raise AssertionError("protected app must not call LLM")
 
 
+class _BudgetAwareLLM(_CompleteJSONLLM):
+    """记录路由控制调用的 max_tokens，用于验证配置真实传入模型。"""
+
+    def __init__(self, payload):
+        super().__init__(payload)
+        self.seen_max_tokens = None
+
+    async def complete_json(self, messages, max_tokens=None):
+        self.seen_max_tokens = max_tokens
+        return await super().complete_json(messages)
+
+
+class _HangingLLM:
+    """模拟路由控制调用超时，验证 fail-closed 行为。"""
+
+    async def complete_json(self, _messages, max_tokens=None):
+        await asyncio.sleep(1)
+
+
 def test_complete_json_routes_chinese_in_app_canvas_semantics():
     """验证中文画小猫经 complete_json 语义路由到真实画布域，且绘制命令可用、浮层命令禁用。"""
     llm = _CompleteJSONLLM(
@@ -311,6 +330,29 @@ def test_model_exception_fails_closed_to_ask_clarification():
     assert "RuntimeError" in decision.reason
     assert SYNTHETIC_INPUT_VERBS <= decision.forbidden_verbs
     assert OVERLAY_ANNOTATION_VERBS <= decision.forbidden_verbs
+
+
+def test_router_passes_token_budget_and_enforces_control_call_timeout():
+    """验证 routing_max_tokens 真正传给模型，且超时会回退为安全澄清而非阻塞任务。"""
+    budget_llm = _BudgetAwareLLM(_payload("regular_desktop", needs_confirmation=False))
+    decision = asyncio.run(
+        IntentRouter(budget_llm, max_tokens=321, timeout_s=1.0).route(
+            "打开页面",
+            frontmost_app="Safari",
+        )
+    )
+    assert decision.task_domain == "regular_desktop"
+    assert budget_llm.seen_max_tokens == 321
+
+    timeout_decision = asyncio.run(
+        IntentRouter(_HangingLLM(), timeout_s=0.01).route(
+            "打开页面",
+            frontmost_app="Safari",
+        )
+    )
+    assert timeout_decision.task_domain == "ask_clarification"
+    assert timeout_decision.source == "fallback"
+    assert "控制面调用超时" in timeout_decision.reason
 
 
 def test_in_app_canvas_missing_vision_or_accessibility_is_blocked_without_overlay_downgrade():

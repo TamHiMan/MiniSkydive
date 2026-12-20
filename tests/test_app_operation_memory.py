@@ -4,12 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import multiprocessing
+import os
 import stat
+import sys
+import types
 from pathlib import Path
 
 import skydive_agent.config as config_module
 import skydive_agent.context.app_memory as app_memory_module
 from skydive_agent.context.app_memory import AppOperationMemory
+
+
+def _process_worker(runs_root: str, count: int) -> None:
+    """用途：在多进程子进程中写入记忆；输入为目录与次数；输出无；副作用：更新共享记忆文件；边界：仅用于并发回归。"""
+    memory = AppOperationMemory(runs_root)
+    for _ in range(count):
+        memory.record_route(
+            app_name="Safari",
+            task_domain="navigation",
+            success=True,
+            actions=["open_url"],
+        )
 
 
 class _AdvancingClock:
@@ -92,7 +108,7 @@ def test_route_records_aggregate_success_failure_and_last_success(
     assert len(same_pattern_success) == 1
     assert same_pattern_success[0]["count"] == 2
     assert same_pattern_success[0]["actions"] == actions
-    assert same_pattern_success[0]["last_reason"] == "second success"
+    assert "last_reason" not in same_pattern_success[0]
     assert any(
         not item["success"] and item["signature"] == "click > type_text > press_key"
         for item in app["route_stats"]
@@ -148,7 +164,7 @@ def test_canvas_verification_stats_and_summary_lesson(tmp_path: Path) -> None:
     assert "freeform" in lowered
     assert "real brush" in lowered
     assert "overlay" in lowered
-    assert "cannot save" in lowered
+    assert "passed=no" in lowered
     assert "persisted after reopen" in lowered
     assert "last_success=" in lowered
     assert "Safari" not in summary
@@ -195,21 +211,16 @@ def test_sensitive_values_are_redacted_and_free_text_is_truncated(
 
     snapshot = memory.snapshot()
     app = snapshot["apps"]["Safari"]
-    stored_reason = app["route_stats"][0]["last_reason"]
     stored_evidence = app["canvas_verification"]["last_evidence"]
     serialized = json.dumps(snapshot, ensure_ascii=False)
     summary = memory.summary_for("Safari")
 
-    assert len(stored_reason) <= 160
-    assert len(stored_evidence) <= 160
-    assert "[REDACTED]" in stored_reason
-    assert "[REDACTED]" in stored_evidence
+    assert stored_evidence == ""
+    assert "last_reason" not in app["route_stats"][0]
     for secret in secrets:
-        assert secret not in stored_reason
-        assert secret not in stored_evidence
         assert secret not in serialized
         assert secret not in summary
-    assert "[REDACTED]" in summary
+    assert "[REDACTED]" not in summary
     assert memory.path.read_text(encoding="utf-8").count("sk-live-") == 0
 
 
@@ -452,3 +463,128 @@ def test_unusable_primary_directory_falls_back_to_user_data_dir(
     assert "Preview" in json.loads(
         memory.path.read_text(encoding="utf-8")
     )["apps"]
+
+
+def test_free_text_reason_and_evidence_are_never_persisted(tmp_path: Path) -> None:
+    """用途：验证即使调用方传入敏感自由文本也不会落盘；输入为临时目录；输出无；副作用：写记忆；边界：只允许结构化枚举与统计。"""
+    memory = AppOperationMemory(tmp_path / "runs")
+    secrets = (
+        "密码是hunter2",
+        "pin是482916",
+        "Cookie: sid=1234567890abcdef",
+        "患者张三的未发表诊断",
+    )
+    for text in secrets:
+        memory.record_route(
+            app_name="Safari",
+            task_domain="login",
+            success=True,
+            actions=["click"],
+            reason=text,
+        )
+        memory.record_canvas_verification(
+            app_name="Freeform",
+            passed=False,
+            used_real_brush=True,
+            evidence=text,
+        )
+
+    raw_text = memory.path.read_text(encoding="utf-8")
+    snapshot = memory.snapshot()
+    for text in secrets:
+        assert text not in raw_text
+        assert text not in json.dumps(snapshot, ensure_ascii=False)
+    assert "last_reason" not in snapshot["apps"]["Safari"]["route_stats"][0]
+    assert snapshot["apps"]["Freeform"]["canvas_verification"]["last_evidence"] == ""
+
+
+def test_multiprocess_records_are_serialized_without_lost_updates(tmp_path: Path) -> None:
+    """用途：验证跨进程读改写不丢计数；输入为临时目录；输出无；副作用：启动 4 个子进程；边界：每个进程写 50 次。"""
+    runs_root = tmp_path / "runs"
+    context = multiprocessing.get_context("spawn")
+    workers = [
+        context.Process(target=_process_worker, args=(str(runs_root), 50))
+        for _ in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(30)
+        assert worker.exitcode == 0
+
+    raw = json.loads((runs_root / "app_operation_memory.json").read_text(encoding="utf-8"))
+    entry = raw["apps"]["Safari"]
+    assert entry["route_success_count"] == 200
+    assert entry["route_stats"][0]["count"] == 200
+
+
+def test_windows_lock_path_locks_and_unlocks_same_zero_byte_offset(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """用途：验证 Windows 文件锁始终锁解锁偏移 0；输入为临时目录；输出无；副作用：写记忆；边界：用假 msvcrt 记录位置，不在 macOS 真正调用 Windows API。"""
+    runs_root = tmp_path / "runs"
+    memory = AppOperationMemory(runs_root)
+    calls: list[tuple[int, int, int]] = []
+
+    fake_msvcrt = types.SimpleNamespace(
+        LK_LOCK=1,
+        LK_UNLCK=2,
+        locking=lambda fd, mode, count: calls.append(
+            (mode, os.lseek(fd, 0, os.SEEK_CUR), count)
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(app_memory_module.os, "name", "nt")
+
+    memory.record_route(
+        app_name="Safari",
+        task_domain="navigation",
+        success=True,
+        actions=["open_url"],
+    )
+
+    assert calls == [(1, 0, 1), (2, 0, 1)]
+    assert memory.path.with_name(memory.path.name + ".lock").stat().st_size == 1
+
+
+def test_initialization_scrubs_legacy_free_text_reason_and_evidence(tmp_path: Path) -> None:
+    """用途：验证升级后会立即清除旧文件中的自由文本字段；输入为临时目录；输出无；副作用：重写旧记忆；边界：结构化统计保留。"""
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    legacy = {
+        "version": 1,
+        "updated_at": 100.0,
+        "apps": {
+            "Safari": {
+                "route_stats": [{
+                    "task_domain": "login",
+                    "success": True,
+                    "actions": ["click"],
+                    "count": 1,
+                    "last_at": 100.0,
+                    "last_reason": "患者张三的未发表诊断",
+                }],
+                "route_success_count": 1,
+                "route_failure_count": 0,
+                "recent_patterns": [],
+                "canvas_verification": {
+                    "attempts": 1,
+                    "passed": 1,
+                    "failed": 0,
+                    "last_evidence": "密码是hunter2",
+                },
+            },
+        },
+    }
+    path = runs_root / "app_operation_memory.json"
+    path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+
+    memory = AppOperationMemory(runs_root)
+
+    raw_text = path.read_text(encoding="utf-8")
+    assert "未发表诊断" not in raw_text
+    assert "hunter2" not in raw_text
+    snapshot = memory.snapshot()
+    assert "last_reason" not in snapshot["apps"]["Safari"]["route_stats"][0]
+    assert snapshot["apps"]["Safari"]["canvas_verification"]["last_evidence"] == ""
+    assert snapshot["apps"]["Safari"]["route_success_count"] == 1

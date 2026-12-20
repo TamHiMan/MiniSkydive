@@ -89,6 +89,7 @@ early_action_max_per_utterance = 5
 semantic_routing = true
 routing_confidence_threshold = 0.72
 routing_max_tokens = 512
+routing_timeout_s = 8.0
 # Cross-session generic App operation memory (no chats/screenshots/secrets stored)
 app_memory_enabled = true
 # Slow-model memory interval recall & controlled bash tool
