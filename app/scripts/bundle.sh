@@ -13,10 +13,10 @@ if [ -z "$SIGN_ID" ]; then
   fi
 fi
 OUT="build"
+FINAL_APP="$OUT/MiniSkydive.app"
 
 mkdir -p "$OUT"
 stage="$(mktemp -d "$PWD/$OUT/.bundle.XXXXXXXX")"
-trap 'rm -rf "$stage"' EXIT
 build_with_swiftpm() {
   echo "==> Building MiniSkydiveApp with SwiftPM ($CONFIG)"
   swift build -c "$CONFIG" --product MiniSkydiveApp &&
@@ -65,8 +65,9 @@ else
     -framework QuartzCore -framework CoreText -framework NaturalLanguage -o "$BIN/MiniSkydiveApp"
 fi
 
-APP="$OUT/MiniSkydive.app"
-rm -rf "$APP" "$OUT/Skydive-Agent.app"
+STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/miniskydive-bundle.XXXXXXXX")"
+APP="$STAGE_ROOT/MiniSkydive.app"
+trap 'rm -rf "$stage" "$STAGE_ROOT"' EXIT
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/MiniSkydiveApp" "$APP/Contents/MacOS/MiniSkydive"
 cp "Resources/MiniSkydive-Info.plist" "$APP/Contents/Info.plist"
@@ -81,6 +82,9 @@ if [ -f "Resources/BrandMark.png" ]; then
 fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
+# Strip Finder metadata / provenance xattrs from the freshly staged bundle before signing.
+xattr -cr "$APP"
+
 if [ -n "$SIGN_ID" ]; then
   codesign --force --options runtime --timestamp --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
 else
@@ -88,6 +92,11 @@ else
 fi
 codesign --verify --strict "$APP"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
+
+# Move the signed bundle into the project build directory on the same volume.
+rm -rf "$FINAL_APP" "$OUT/Skydive-Agent.app"
+mv "$APP" "$FINAL_APP"
+codesign --verify --strict "$FINAL_APP"
 
 # Register the project root & venv Python so MiniSkydive.app always finds its brain
 SUPPORT_DIR="$HOME/Library/Application Support/Skydive-Agent"
@@ -99,5 +108,5 @@ cat > "$SUPPORT_DIR/brain.json" <<JSON
 }
 JSON
 
-echo "==> done: $ROOT/app/$APP"
+echo "==> done: $ROOT/app/$FINAL_APP"
 echo "    registered brain: $ROOT/.venv/bin/python"

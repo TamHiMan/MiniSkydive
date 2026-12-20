@@ -104,6 +104,12 @@ class ContextConfig:
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
     restore_recent_memory: bool = True
+    # 自动生成数据的硬上限：持续看屏/持久记忆保持开启，旧截图按时间或容量滚动淘汰。
+    screenshot_max_mb: int = 2048
+    screenshot_max_age_hours: float = 168.0
+    history_max_mb: int = 128
+    history_max_age_days: float = 30.0
+    storage_prune_every_frames: int = 25
 
 
 @dataclass
@@ -174,6 +180,12 @@ class AgentConfig:
     early_action_on_partial: bool = True
     early_action_min_chars: int = 3
     early_action_max_per_utterance: int = 5
+    # LLM 语义路由：先用结构化视觉理解选择任务领域与工具边界，再进入快执行器。
+    semantic_routing: bool = True
+    routing_confidence_threshold: float = 0.72
+    routing_max_tokens: int = 512
+    # 跨会话记录 App 的通用操作经验（不保存聊天正文、截图或密钥）。
+    app_memory_enabled: bool = True
     # Slow-model memory recall & controlled bash tool loop
     allow_slow_bash: bool = True
     slow_bash_timeout_s: float = 30.0

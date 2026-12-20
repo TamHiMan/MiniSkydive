@@ -31,6 +31,16 @@ public enum ConnectionStatus: String, Equatable, Sendable {
     case connecting
     case connected
     case unreachable
+
+    /// 返回连接状态的中文界面标题；无输入与副作用，底层协议原始值保持不变。
+    public var displayTitle: String {
+        switch self {
+        case .offline: return "离线"
+        case .connecting: return "连接中"
+        case .connected: return "已连接"
+        case .unreachable: return "无法连接"
+        }
+    }
 }
 
 public enum AgentPhase: String, Equatable, Sendable {
@@ -40,13 +50,14 @@ public enum AgentPhase: String, Equatable, Sendable {
     case paused
     case error
 
+    /// 返回智能体阶段的中文界面标题；无输入与副作用，枚举原始值保持不变。
     public var displayTitle: String {
         switch self {
-        case .idle: return "Idle"
-        case .listening: return "Listening"
-        case .working: return "Working"
-        case .paused: return "Paused"
-        case .error: return "Error"
+        case .idle: return "空闲"
+        case .listening: return "聆听中"
+        case .working: return "处理中"
+        case .paused: return "已暂停"
+        case .error: return "出错"
         }
     }
 }
@@ -81,6 +92,16 @@ public struct TaskRecord: Identifiable, Equatable, Sendable {
     }
 
     public var isActive: Bool { state == "active" }
+
+    /// 返回面向界面的中文任务状态；底层 `state` 仍保留协议原值。
+    public var displayState: String {
+        switch state {
+        case "active": return "进行中"
+        case "done": return "已完成"
+        case "stopped": return "已停止"
+        default: return state
+        }
+    }
 }
 
 public struct LiveBubble: Equatable, Sendable {
@@ -257,6 +278,34 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         self.asrEndpoint = asrEndpoint
         self.asrModel = asrModel
         self.asrHasToken = asrHasToken
+    }
+}
+
+public struct BackendStorageStats: Equatable, Sendable {
+    public var frames: Int
+    public var screenshotMB: Double
+    public var totalMB: Double
+    public var screenshotMaxMB: Double
+    public var screenshotMaxAgeHours: Double
+    public var historyMaxMB: Double
+    public var historyMaxAgeDays: Double
+
+    public init(
+        frames: Int = 0,
+        screenshotMB: Double = 0,
+        totalMB: Double = 0,
+        screenshotMaxMB: Double = 2048,
+        screenshotMaxAgeHours: Double = 168,
+        historyMaxMB: Double = 128,
+        historyMaxAgeDays: Double = 30
+    ) {
+        self.frames = frames
+        self.screenshotMB = screenshotMB
+        self.totalMB = totalMB
+        self.screenshotMaxMB = screenshotMaxMB
+        self.screenshotMaxAgeHours = screenshotMaxAgeHours
+        self.historyMaxMB = historyMaxMB
+        self.historyMaxAgeDays = historyMaxAgeDays
     }
 }
 

@@ -31,6 +31,14 @@ compact_evicted_summary = true
 prefill_on_rollover = true
 image_token_estimate = 900
 runs_dir = "runs"
+persistent_desktop_memory = true
+restore_recent_memory = true
+# 自动生成数据硬上限：保留近期记忆，超龄或超额时最旧优先滚动清理。
+screenshot_max_mb = 2048
+screenshot_max_age_hours = 168.0
+history_max_mb = 128
+history_max_age_days = 30.0
+storage_prune_every_frames = 25
 
 [vad]
 # Runs locally on CPU via Silero ONNX (no GPU needed); only detected speech WAV is sent to ASR
@@ -77,6 +85,12 @@ jpeg_quality = 60
 early_action_on_partial = true
 early_action_min_chars = 3
 early_action_max_per_utterance = 5
+# Semantic intent routing (one structured LLM call per new full user request)
+semantic_routing = true
+routing_confidence_threshold = 0.72
+routing_max_tokens = 512
+# Cross-session generic App operation memory (no chats/screenshots/secrets stored)
+app_memory_enabled = true
 # Slow-model memory interval recall & controlled bash tool
 allow_slow_bash = true
 slow_bash_timeout_s = 30.0

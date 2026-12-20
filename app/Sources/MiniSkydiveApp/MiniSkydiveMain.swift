@@ -65,7 +65,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] phase in
                 self?.statusItem?.button?.setAccessibilityLabel(
-                    phase == .idle ? "MiniSkydive" : "MiniSkydive, \(phase.displayTitle)"
+                    phase == .idle ? "MiniSkydive" : "MiniSkydive，\(phase.displayTitle)"
                 )
             }
             .store(in: &cancellables)
@@ -90,30 +90,31 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         vm.shutdown()
     }
 
-    /// Standard application & Edit menu so Cmd+C / Cmd+V / Cmd+X / Cmd+A / Cmd+Z work in all windows.
+    /// 配置中文应用菜单与编辑菜单，使撤销、重做、剪切、拷贝、粘贴和全选快捷键在所有窗口生效；
+    /// 无输入输出，只修改 NSApp.mainMenu，不改变快捷键映射或剪贴板内容。
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
 
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(redo)
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
@@ -151,6 +152,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 创建状态栏图标与中文快捷菜单；无输入输出，只注册菜单项与点击回调，不主动触发任务。
     private func setupMenuBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = item.button {
@@ -166,31 +168,31 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-        let toggleBar = NSMenuItem(title: "Show / Hide Floating Bar (⌥Space)", action: #selector(menuToggleBar), keyEquivalent: "")
+        let toggleBar = NSMenuItem(title: "显示 / 隐藏悬浮栏（⌥Space）", action: #selector(menuToggleBar), keyEquivalent: "")
         toggleBar.target = self
         menu.addItem(toggleBar)
 
-        let toggleLive = NSMenuItem(title: "Toggle Live Voice (⌃Space)", action: #selector(menuToggleLive), keyEquivalent: "")
+        let toggleLive = NSMenuItem(title: "切换实时语音（⌃Space）", action: #selector(menuToggleLive), keyEquivalent: "")
         toggleLive.target = self
         menu.addItem(toggleLive)
 
-        let toggleDraw = NSMenuItem(title: "Draw on Screen (⌥D)", action: #selector(menuToggleDraw), keyEquivalent: "")
+        let toggleDraw = NSMenuItem(title: "在屏幕上绘制（⌥D）", action: #selector(menuToggleDraw), keyEquivalent: "")
         toggleDraw.target = self
         menu.addItem(toggleDraw)
 
         menu.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "Settings & API…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "设置与 API…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        let historyItem = NSMenuItem(title: "Task History…", action: #selector(menuOpenHistory), keyEquivalent: "")
+        let historyItem = NSMenuItem(title: "任务历史…", action: #selector(menuOpenHistory), keyEquivalent: "")
         historyItem.target = self
         menu.addItem(historyItem)
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 MiniSkydive", action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -279,6 +281,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 打开或置前设置窗口；无输入输出，会创建窗口并激活 App，不修改配置值或权限。
     func openSettingsWindow() {
         if let win = settingsWindow {
             win.makeKeyAndOrderFront(nil)
@@ -291,7 +294,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "MiniSkydive Settings"
+        win.title = "MiniSkydive 设置"
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: SettingsWindowView(vm: vm))
@@ -300,6 +303,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         self.settingsWindow = win
     }
 
+    /// 打开或置前任务历史窗口；无输入输出，只恢复或创建本地窗口，不请求网络数据。
     func openHistoryWindow() {
         if let win = historyWindow {
             win.makeKeyAndOrderFront(nil)
@@ -312,7 +316,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "MiniSkydive Task History"
+        win.title = "MiniSkydive 任务历史"
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: HistoryWindowView(vm: vm))

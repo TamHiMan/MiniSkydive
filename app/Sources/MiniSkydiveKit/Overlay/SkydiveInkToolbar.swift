@@ -51,32 +51,35 @@ final class SkydiveInkToolbar: NSPanel {
             root.addSubview(b)
         }
         clear.frame = NSRect(x: 3, y: 1, width: 101, height: 38)
-        clear.title = "Clear · Esc"
-        clear.toolTip = "Clear drawings and captions (Esc)"
+        clear.title = "清除 · Esc"
+        clear.toolTip = "清除屏幕绘制与字幕（Esc）"
         clear.action = #selector(clearPressed)
         draw.frame = NSRect(x: 105, y: 1, width: 85, height: 38)
         draw.action = #selector(drawPressed)
         brush.frame = NSRect(x: 191, y: 1, width: 94, height: 38)
         brush.action = #selector(brushPressed)
-        brush.toolTip = "Switch between pen and marker"
+        brush.toolTip = "在画笔与荧光笔之间切换"
         swatch.frame = NSRect(x: 285, y: 1, width: 40, height: 38)
         swatch.imagePosition = .imageOnly
         swatch.action = #selector(colorPressed)
-        swatch.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Ink color")?
+        swatch.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "墨迹颜色")?
             .withSymbolConfiguration(.init(pointSize: 21, weight: .medium))
     }
 
+    /// 根据绘制开关、画笔类型、颜色名和可见性刷新工具条标题与提示；
+    /// 仅更新 AppKit 控件外观与辅助说明，不改变绘制状态或捕获输入。
     func update(drawing: Bool, marker: Bool, color: String, visible: Bool) {
-        draw.title = drawing ? " Done" : " Draw"
+        draw.title = drawing ? " 完成" : " 绘制"
         draw.image = NSImage(systemSymbolName: drawing ? "checkmark" : "pencil", accessibilityDescription: nil)
         draw.contentTintColor = drawing ? .systemMint : .white
-        draw.toolTip = drawing ? "Resume click-through (⌥D)" : "Draw on screen (⌥D)"
-        brush.title = marker ? " Marker" : " Pen"
+        draw.toolTip = drawing ? "恢复鼠标穿透（⌥D）" : "在屏幕上绘制（⌥D）"
+        brush.title = marker ? " 荧光笔" : " 画笔"
         brush.image = NSImage(systemSymbolName: marker ? "highlighter" : "pencil.tip", accessibilityDescription: nil)
         brush.contentTintColor = marker ? .systemYellow : .white
         swatch.contentTintColor = InkPalette.color(color)
-        swatch.toolTip = "\(color.capitalized) · Next color"
-        swatch.setAccessibilityLabel("Ink color: \(color.capitalized). Select next color")
+        let colorName = localizedColorName(color)
+        swatch.toolTip = "\(colorName) · 切换下一个颜色"
+        swatch.setAccessibilityLabel("墨迹颜色：\(colorName)。选择下一个颜色")
         if visible {
             // The floating controls also default to the upper right.
             let area = display.visibleFrame
@@ -91,6 +94,25 @@ final class SkydiveInkToolbar: NSPanel {
             if !isVisible { orderFrontRegardless() }
         }
         if !visible && isVisible { orderOut(nil) }
+    }
+
+    /// 将墨迹调色板协议名转换为中文颜色名；仅用于辅助说明，不改变颜色值或切换顺序。
+    private func localizedColorName(_ rawName: String) -> String {
+        switch rawName.lowercased() {
+        case "coral": return "珊瑚红"
+        case "amber", "yellow", "gold": return "琥珀黄"
+        case "sky", "blue", "cyan", "teal": return "天空蓝"
+        case "mint", "green", "emerald", "lime": return "薄荷绿"
+        case "violet", "purple", "indigo": return "紫罗兰"
+        case "white", "cream": return "白色"
+        case "ink", "black", "navy": return "墨黑"
+        case "gray", "grey", "silver": return "灰色"
+        case "red", "crimson", "maroon": return "红色"
+        case "pink", "rose", "magenta": return "粉色"
+        case "orange", "peach": return "橙色"
+        case "brown", "chocolate", "tan", "beige": return "棕色"
+        default: return rawName
+        }
     }
 
     @objc private func clearPressed() { controller?.clearInk() }

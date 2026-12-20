@@ -92,6 +92,7 @@ class EngineEvent:
         "frame.captured",
         "input.accepted",
         "task.started",
+        "route.decision",
         "action.emit",
         "action.result",
         "assistant.reply",

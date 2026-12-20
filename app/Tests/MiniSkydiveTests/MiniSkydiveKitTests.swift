@@ -83,6 +83,19 @@ struct MiniSkydiveKitTests {
         #expect(abs(pt.y - 478.0) < 0.01)
     }
 
+    @Test("BrainLauncher prepends project src to PYTHONPATH when an iCloud-hidden pth would be skipped")
+    func brainLauncherPythonPathFallback() {
+        let env = BrainLauncher.launchEnvironment(
+            base: ["PYTHONPATH": "/existing/site", "PATH": "/usr/bin:/bin"],
+            workingDirectory: "/Users/test/MiniSkydive",
+            extraEnv: ["SKYDIVE_MODEL": "vision-model"],
+            directoryExists: { $0 == "/Users/test/MiniSkydive/src" }
+        )
+        #expect(env["PYTHONPATH"] == "/Users/test/MiniSkydive/src:/existing/site")
+        #expect(env["SKYDIVE_MODEL"] == "vision-model")
+        #expect(env["PYTHONDONTWRITEBYTECODE"] == "1")
+    }
+
     @Test("FrameDiffEstimator detects localized visual change bounding rect")
     func frameDiffRectDetection() {
         let gridW = 16

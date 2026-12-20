@@ -39,6 +39,7 @@ from ..actions.executor import (
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
+from ..context.storage_retention import StorageRetentionPolicy
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -372,7 +373,10 @@ class _SkydiveWireExecutor:
         if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
             is_android = self._session._resolved_target() == "android"
             use_frame = frame if is_android else (self._session.latest_app_frame or frame)
-            if verb in ("stroke", "circle", "ellipse") and not is_android:
+            # Real drive-mode strokes are already rendered inside the target app.
+            # Mirroring them onto MiniSkydive's transparent overlay makes users see
+            # fake duplicate ink; keep that visual only for dry-run simulation.
+            if verb in ("stroke", "circle", "ellipse") and not is_android and self._session.mode == "dry-run":
                 pts, color, fw, fh = _build_ink_stroke(
                     cmd,
                     use_frame,
@@ -588,6 +592,7 @@ class SkydiveAppSession:
                 cfg.context.runs_dir,
                 session_id=memory_id,
                 include_legacy_sessions=cfg.context.persistent_desktop_memory,
+                retention_policy=StorageRetentionPolicy.from_context(cfg.context),
             ),
             frame_provider=self._provide_latest_frame,
             fresh_frame_provider=self._capture_fresh_frame,

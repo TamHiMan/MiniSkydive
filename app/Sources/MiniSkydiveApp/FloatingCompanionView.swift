@@ -139,38 +139,59 @@ struct FloatingCompanionView: View {
 
     // MARK: - Phase Badge Info
 
+    /// 将后端阶段词转换为简洁中文标签；仅影响显示文本，不改变协议状态判断。
     private var phaseDisplay: (label: String, color: Color, busy: Bool) {
         switch vm.connection {
-        case .offline: return ("OFFLINE", .secondary, false)
-        case .connecting: return ("SYNC", MSDesign.amber, false)
-        case .unreachable: return ("RETRY", MSDesign.rose, false)
+        case .offline: return ("离线", .secondary, false)
+        case .connecting: return ("连接中", MSDesign.amber, false)
+        case .unreachable: return ("重试", MSDesign.rose, false)
         case .connected:
             if vm.isSpeaking {
-                return ("HEARING", MSDesign.sky, false)
+                return ("正在收音", MSDesign.sky, false)
             }
             let busy = vm.activeTask != nil || vm.phase == .working
             let word = vm.phaseLabel.trimmingCharacters(in: .whitespacesAndNewlines)
             if !vm.liveEnabled && !busy {
-                return ("PAUSED", MSDesign.amber, false)
+                return ("已暂停", MSDesign.amber, false)
             }
             let lower = word.lowercased()
+            let localized = localizedPhaseWord(word)
             if lower.contains("plan") || lower.contains("think") {
-                return (word.uppercased(), MSDesign.indigo, true)
+                return (localized, MSDesign.indigo, true)
             }
             if lower.contains("search") || lower.contains("recall") {
-                return (word.uppercased(), MSDesign.sky, true)
+                return (localized, MSDesign.sky, true)
             }
             if lower.contains("tool") || lower.contains("bash") {
-                return (word.uppercased(), MSDesign.amber, true)
+                return (localized, MSDesign.amber, true)
             }
             if lower.contains("action") || busy {
-                return ((word.isEmpty ? "ACTION" : word.uppercased()), MSDesign.sky, true)
+                return ((word.isEmpty ? "执行中" : localized), MSDesign.sky, true)
             }
             if !word.isEmpty && vm.phase == .listening {
-                return ("LISTENING", MSDesign.emerald, false)
+                return ("聆听中", MSDesign.emerald, false)
             }
-            return vm.liveEnabled ? ("LIVE", MSDesign.emerald, false) : ("PAUSED", MSDesign.amber, false)
+            return vm.liveEnabled ? ("实时在线", MSDesign.emerald, false) : ("已暂停", MSDesign.amber, false)
         }
+    }
+
+    /// 输入后端阶段词，输出界面用中文短语；无匹配时原样返回，不产生副作用。
+    private func localizedPhaseWord(_ word: String) -> String {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.contains("plan") { return "规划中" }
+        if lower.contains("think") { return "思考中" }
+        if lower.contains("search") { return "搜索中" }
+        if lower.contains("recall") || lower.contains("memory") { return "回忆中" }
+        if lower.contains("bash") || lower.contains("terminal") || lower.contains("command") { return "执行命令" }
+        if lower.contains("tool") { return "调用工具" }
+        if lower.contains("action") || lower.contains("acting") { return "执行中" }
+        if lower.contains("work") { return "处理中" }
+        if lower.contains("listen") { return "聆听中" }
+        if lower.contains("idle") { return "空闲" }
+        if lower.contains("pause") { return "已暂停" }
+        if lower.contains("error") { return "出错" }
+        return trimmed
     }
 
     // MARK: - Main Slim 52pt Floating Bar
@@ -218,10 +239,10 @@ struct FloatingCompanionView: View {
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .help(vm.liveEnabled ? "Click to pause 24/7 voice & vision (⌃Space)" : "Click to start 24/7 voice & vision (⌃Space)")
+            .help(vm.liveEnabled ? "点击暂停语音与视觉监听（⌃Space）" : "点击开启语音与视觉监听（⌃Space）")
 
             // Center: Direct inline prompt input
-            TextField(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…", text: $vm.draftText)
+            TextField(info.busy ? "正在向 MiniSkydive 提问…" : "向 MiniSkydive 提问，或直接说话…", text: $vm.draftText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.primary)
@@ -235,14 +256,14 @@ struct FloatingCompanionView: View {
                 Button { vm.stopCurrentTask() } label: {
                     HStack(spacing: 4) {
                         RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 7, height: 7)
-                        Text("Stop").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.white)
+                        Text("停止").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.white)
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 30)
                     .background(Capsule().fill(MSDesign.rose))
                 }
                 .buttonStyle(.plain)
-                .help("Stop current action (Esc)")
+                .help("停止当前动作（Esc）")
             } else if hasText {
                 Button { vm.submitDraft() } label: {
                     Image(systemName: "arrow.up")
@@ -268,20 +289,20 @@ struct FloatingCompanionView: View {
                 barIconButton(
                     "paintbrush.pointed",
                     active: drawer == .ink || vm.overlay.model.drawModeActive || vm.overlay.model.hasActiveInk,
-                    help: "Screen ink and captions (⌥D to draw)"
+                    help: "屏幕绘制与字幕（⌥D）"
                 ) {
                     drawer = (drawer == .ink) ? .none : .ink
                 }
-                barIconButton("key.horizontal", active: drawer == .api, help: "API URL, Model & Token") {
+                barIconButton("key.horizontal", active: drawer == .api, help: "API 地址、模型与 Token") {
                     drawer = (drawer == .api) ? .none : .api
                     if drawer == .api {
                         Task { await vm.syncConfigFromBackend() }
                     }
                 }
-                barIconButton("list.bullet.rectangle", active: drawer == .activity, help: "Active & Recent Runs") {
+                barIconButton("list.bullet.rectangle", active: drawer == .activity, help: "当前与最近任务") {
                     drawer = (drawer == .activity) ? .none : .activity
                 }
-                barIconButton("gearshape", active: false, help: "Settings", action: openSettings)
+                barIconButton("gearshape", active: false, help: "设置", action: openSettings)
             }
         }
         .padding(.horizontal, 9)
@@ -330,7 +351,7 @@ struct FloatingCompanionView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(2)
             Spacer()
-            Button("Reconnect") {
+            Button("重新连接") {
                 vm.bootAndConnect()
             }
             .buttonStyle(MSSecondaryButtonStyle())
@@ -349,15 +370,15 @@ struct FloatingCompanionView: View {
 
         let msg: String = {
             if micNotDetermined && !needScreen {
-                return "Microphone access required for live voice control."
+                return "实时语音控制需要麦克风权限。"
             } else if needScreen {
-                return "Screen Recording required — enable MiniSkydive in System Settings (after an update, remove with '-' & re-add), then Relaunch."
+                return "需要屏幕录制权限——请在“系统设置”中启用 MiniSkydive（更新后需点“−”移除再重新添加），然后重新启动。"
             } else if onlySilent {
-                return "No audio detected from the active microphone — check Sound Input or click Retry."
+                return "当前麦克风没有检测到声音——请检查声音输入，或点击“重试”。"
             } else if onlyAccessibility {
-                return "Accessibility required for desktop control — enable MiniSkydive in System Settings → Accessibility."
+                return "桌面控制需要辅助功能权限——请在“系统设置 → 辅助功能”中启用 MiniSkydive。"
             } else {
-                return "Microphone access denied — enable MiniSkydive in System Settings → Microphone, then Relaunch."
+                return "麦克风权限被拒绝——请在“系统设置 → 麦克风”中启用 MiniSkydive，然后重新启动。"
             }
         }()
 
@@ -371,26 +392,26 @@ struct FloatingCompanionView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             if micNotDetermined && !needScreen {
-                Button("Allow Mic") {
+                Button("允许麦克风") {
                     vm.requestMicPermission()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
             } else if onlyAccessibility {
-                Button("Grant") {
+                Button("授权") {
                     vm.requestAccessibilityPermission()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
             } else if onlySilent {
-                Button("Sound") {
+                Button("声音设置") {
                     vm.openSoundInputSettings()
                 }
                 .buttonStyle(MSSecondaryButtonStyle())
-                Button("Retry") {
+                Button("重试") {
                     vm.retryMicCapture()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
             } else {
-                Button("Settings") {
+                Button("打开设置") {
                     if needScreen {
                         vm.requestScreenPermission()
                     } else {
@@ -398,7 +419,7 @@ struct FloatingCompanionView: View {
                     }
                 }
                 .buttonStyle(MSSecondaryButtonStyle())
-                Button("Relaunch") {
+                Button("重新启动") {
                     vm.relaunchApp()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
@@ -413,7 +434,7 @@ struct FloatingCompanionView: View {
                     .background(Circle().fill(Color.primary.opacity(0.06)))
             }
             .buttonStyle(.plain)
-            .help("Dismiss")
+            .help("关闭")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -429,7 +450,7 @@ struct FloatingCompanionView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Circle().fill(accent).frame(width: 6, height: 6)
-                Text(b.isTranscript ? "LIVE VOICE" : "MINISKYDIVE")
+                Text(b.isTranscript ? "实时语音" : "MINISKYDIVE")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(accent)
                 Spacer()
@@ -478,18 +499,18 @@ struct FloatingCompanionView: View {
     private var inkDrawerCard: some View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
-                Toggle("Draw on Screen (⌥D)", isOn: Binding(
+                Toggle("在屏幕上绘制（⌥D）", isOn: Binding(
                     get: { vm.overlay.model.drawModeActive },
                     set: { vm.overlay.setDrawMode($0) }
                 ))
                 .frame(width: 184)
                 Spacer(minLength: 0)
-                Picker("Tool", selection: Binding(
+                Picker("绘制工具", selection: Binding(
                     get: { vm.overlay.model.inkTool },
                     set: { vm.overlay.setDrawMode(vm.overlay.model.drawModeActive, tool: $0) }
                 )) {
-                    Text("Pen").tag(InkToolKind.pen)
-                    Text("Marker").tag(InkToolKind.marker)
+                    Text("画笔").tag(InkToolKind.pen)
+                    Text("荧光笔").tag(InkToolKind.marker)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
@@ -503,14 +524,14 @@ struct FloatingCompanionView: View {
             }
             Divider()
             HStack(spacing: 10) {
-                Toggle("Captions for Replies", isOn: $vm.routeRepliesToCaptions)
+                Toggle("在底部字幕显示回复", isOn: $vm.routeRepliesToCaptions)
                     .frame(width: 196)
                 Spacer()
                 Button { vm.overlay.clearInk() } label: {
-                    Label("Clear Ink", systemImage: "eraser")
+                    Label("清除笔迹", systemImage: "eraser")
                 }
                 .buttonStyle(MSSecondaryButtonStyle())
-                .help("Clear screen ink, labels and captions (Esc)")
+                .help("清除屏幕笔迹、标注与字幕（Esc）")
             }
         }
         .font(.system(size: 12, weight: .medium))
@@ -534,7 +555,26 @@ struct FloatingCompanionView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help(name.capitalized)
+        .help(localizedInkColor(name))
+    }
+
+    /// 将墨迹调色板协议名转换为中文提示；仅用于界面，不影响颜色映射或绘制行为。
+    private func localizedInkColor(_ name: String) -> String {
+        switch name.lowercased() {
+        case "coral": return "珊瑚红"
+        case "amber", "yellow", "gold": return "琥珀黄"
+        case "sky", "blue", "cyan", "teal": return "天空蓝"
+        case "mint", "green", "emerald", "lime": return "薄荷绿"
+        case "violet", "purple", "indigo": return "紫罗兰"
+        case "white", "cream": return "白色"
+        case "ink", "black", "navy": return "墨黑"
+        case "gray", "grey", "silver": return "灰色"
+        case "red", "crimson", "maroon": return "红色"
+        case "pink", "rose", "magenta": return "粉色"
+        case "orange", "peach": return "橙色"
+        case "brown", "chocolate", "tan", "beige": return "棕色"
+        default: return name
+        }
     }
 
     // MARK: - API & Model Quick Drawer
@@ -542,14 +582,14 @@ struct FloatingCompanionView: View {
     private var apiDrawerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("OPEN API CONFIGURATION")
+                Text("API 配置")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(MSDesign.indigo)
                 Spacer()
                 if let banner = vm.configBanner {
                     Text(banner)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(banner.hasPrefix("Saved") ? MSDesign.emerald : MSDesign.rose)
+                        .foregroundStyle(banner.hasPrefix("已保存") ? MSDesign.emerald : MSDesign.rose)
                 }
                 Button { drawer = .none } label: {
                     Image(systemName: "xmark")
@@ -562,28 +602,28 @@ struct FloatingCompanionView: View {
 
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                 GridRow {
-                    Text("LLM URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text("大模型地址").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     TextField("https://api.example.com/v1", text: $vm.llmBaseURL)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
                 }
                 GridRow {
-                    Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text("模型").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     TextField("your-vision-model", text: $vm.llmModel)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
                 }
                 GridRow {
-                    Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text("大模型 Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     HStack(spacing: 6) {
-                        SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
+                        SecureField(vm.hasSavedLLMToken ? "已保存（输入可替换）" : "sk-…", text: $vm.llmTokenInput)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                         if vm.hasSavedLLMToken {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 11))
                                 .foregroundStyle(MSDesign.emerald)
-                            Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                            Button("清除") { vm.applyConfig(clearLLMToken: true) }
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                                 .buttonStyle(.plain)
@@ -595,13 +635,13 @@ struct FloatingCompanionView: View {
             Divider().opacity(0.35)
 
             HStack {
-                Text("SPEECH / ASR")
+                Text("语音识别 / ASR")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Spacer()
                 Picker("", selection: $vm.asrMode) {
-                    Text("Built-in Local").tag("local")
-                    Text("Remote API").tag("http")
+                    Text("内置本地").tag("local")
+                    Text("远程 API").tag("http")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -614,20 +654,20 @@ struct FloatingCompanionView: View {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(MSDesign.emerald)
-                    Text("On-device speech recognition")
+                    Text("本机离线语音识别")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                     GridRow {
-                        Text("ASR URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Text("ASR 地址").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         TextField("https://api.siliconflow.cn/v1/audio/transcriptions", text: $vm.asrEndpoint)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                     }
                     GridRow {
-                        Text("ASR Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Text("ASR 模型").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         TextField("FunAudioLLM/SenseVoiceSmall", text: $vm.asrModel)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
@@ -635,14 +675,14 @@ struct FloatingCompanionView: View {
                     GridRow {
                         Text("ASR Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         HStack(spacing: 6) {
-                            SecureField(vm.hasSavedASRToken ? "Saved (enter to replace)" : "sk-...", text: $vm.asrTokenInput)
+                            SecureField(vm.hasSavedASRToken ? "已保存（输入可替换）" : "sk-…", text: $vm.asrTokenInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
                             if vm.hasSavedASRToken {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.system(size: 11))
                                     .foregroundStyle(MSDesign.emerald)
-                                Button("Clear") { vm.applyConfig(clearASRToken: true) }
+                                Button("清除") { vm.applyConfig(clearASRToken: true) }
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
                                     .buttonStyle(.plain)
@@ -653,10 +693,10 @@ struct FloatingCompanionView: View {
             }
 
             HStack {
-                Button("All Settings...") { drawer = .none; openSettings() }
+                Button("全部设置…") { drawer = .none; openSettings() }
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).buttonStyle(.plain)
                 Spacer()
-                Button(vm.isSavingConfig ? "Applying…" : "Save & Apply") {
+                Button(vm.isSavingConfig ? "正在应用…" : "保存并应用") {
                     vm.applyConfig()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
@@ -673,14 +713,14 @@ struct FloatingCompanionView: View {
     private var activityDrawerCard: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text(vm.activeTask != nil ? "ACTIVE TASK" : "RECENT RUNS")
+                Text(vm.activeTask != nil ? "当前任务" : "最近任务")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(MSDesign.indigo)
                 Spacer()
-                Button("Full History") { drawer = .none; openHistory() }
+                Button("完整历史") { drawer = .none; openHistory() }
                     .font(.system(size: 11, weight: .medium)).foregroundStyle(MSDesign.indigo).buttonStyle(.plain)
                 Button { NSApp.terminate(nil) } label: {
-                    Text("Quit").font(.system(size: 11, weight: .medium)).foregroundStyle(MSDesign.rose)
+                    Text("退出").font(.system(size: 11, weight: .medium)).foregroundStyle(MSDesign.rose)
                 }
                 .buttonStyle(.plain)
                 .padding(.leading, 8)
@@ -699,7 +739,7 @@ struct FloatingCompanionView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .lineLimit(1)
                         Spacer()
-                        Button("Stop") { vm.stopCurrentTask() }
+                        Button("停止") { vm.stopCurrentTask() }
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(MSDesign.rose)
                             .buttonStyle(.plain)
@@ -715,7 +755,7 @@ struct FloatingCompanionView: View {
                     }
                 }
             } else if vm.tasks.isEmpty {
-                Text("No runs yet — speak or type below to get started.")
+                Text("暂无任务——在下方说话或输入指令即可开始。")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             } else {
                 ForEach(vm.tasks.prefix(4)) { t in
@@ -733,7 +773,7 @@ struct FloatingCompanionView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .help("Run again")
+                        .help("再次运行")
                         Text(relativeAge(t.updatedAt))
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -742,7 +782,7 @@ struct FloatingCompanionView: View {
             }
 
             HStack(spacing: 12) {
-                Text("⌃Space Voice · ⌥Space Show/Hide Bar · Esc×2 Pause")
+                Text("⌃Space 语音 · ⌥Space 悬浮栏 · Esc×2 暂停")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -764,12 +804,14 @@ struct FloatingCompanionView: View {
             )
     }
 
+    /// 输入任务更新时间，输出紧凑的相对时间中文文本；仅用于界面显示，无副作用。
     private func relativeAge(_ date: Date) -> String {
         let s = Date().timeIntervalSince(date)
-        if s < 60 { return "now" }
-        if s < 3600 { return "\(max(1, Int(s / 60)))m" }
-        if s < 86400 { return "\(Int(s / 3600))h" }
+        if s < 60 { return "刚刚" }
+        if s < 3600 { return "\(max(1, Int(s / 60))) 分钟" }
+        if s < 86400 { return "\(Int(s / 3600)) 小时" }
         let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = "EEE"
         return f.string(from: date)
     }

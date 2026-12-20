@@ -52,6 +52,14 @@ class DualModeLLM(Protocol):
 
     def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]: ...
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult: ...
+    async def complete_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        purpose: str = "json",
+    ) -> LLMCallResult: ...
     async def aclose(self) -> None: ...
 
 
@@ -335,6 +343,69 @@ class UnifiedDualModeLLM:
             content=content,
             reasoning_content=reasoning,
             elapsed_ms=elapsed_ms,
+            usage=usage,
+        )
+
+    async def complete_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        purpose: str = "json",
+    ) -> LLMCallResult:
+        """执行一次非流式严格 JSON 补全：输入 OpenAI 多模态消息、输出模型文本与耗时，
+        仅用于语义路由等控制面任务；沿用当前模型/凭据与图片去重，不写入共享 KV 记忆。"""
+        await self._ensure_dedup_probe()
+        t0 = time.perf_counter()
+        force_keys: set[str] | None = None
+        resp: httpx.Response | None = None
+        for attempt in range(3):
+            wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
+            payload = self.build_fast_action_payload(wire_msgs)
+            payload.pop("stream_options", None)
+            payload["stream"] = False
+            payload["response_format"] = {"type": "json_object"}
+            payload["max_tokens"] = max(128, min(int(max_tokens), 4096))
+            payload["temperature"] = max(0.0, min(float(temperature), 1.0))
+            try:
+                resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                if self._activate_fallback(type(exc).__name__):
+                    force_keys = None
+                    continue
+                raise
+            if resp.status_code == 409 and attempt == 0:
+                try:
+                    missing = set(resp.json().get("missing_keys") or [])
+                except Exception:
+                    missing = set(self._uploaded_img_keys)
+                self._uploaded_img_keys.difference_update(missing)
+                force_keys = missing or set(self._uploaded_img_keys)
+                continue
+            if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                force_keys = None
+                continue
+            if resp.status_code < 400:
+                self._uploaded_img_keys.update(newly_sent)
+            break
+        assert resp is not None
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if resp.status_code >= 400:
+            raise RuntimeError(f"{purpose} LLM HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        choices = data.get("choices") or []
+        msg = choices[0].get("message") if choices else {}
+        content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+        reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
+        self.last_usage = usage
+        self.last_ttft_ms = elapsed_ms
+        return LLMCallResult(
+            content=content,
+            reasoning_content=reasoning,
+            elapsed_ms=elapsed_ms,
+            ttft_ms=elapsed_ms,
             usage=usage,
         )
 

@@ -53,6 +53,18 @@ public final class BrainLauncher {
         logDirectoryURL.appendingPathComponent("brain.log")
     }
 
+    /// 在启动后端前轮转生成的日志：输入日志 URL 与字节上限，超过上限时只保留一个 `.1` 备份；
+    /// 仅操作 MiniSkydive 自己的日志文件，不触碰用户源码、模型、配置或凭据。
+    static func rotateLogIfNeeded(_ url: URL, maxBytes: Int64 = 32 * 1024 * 1024) {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value >= maxBytes else { return }
+        let backup = url.appendingPathExtension("1")
+        try? fm.removeItem(at: backup)
+        try? fm.moveItem(at: url, to: backup)
+    }
+
     public static var installRecordURL: URL {
         supportDirectoryURL.appendingPathComponent("brain.json")
     }
@@ -138,6 +150,44 @@ public final class BrainLauncher {
         return comps.url
     }
 
+    /// 构造本地后端子进程环境：输入基础环境、工作目录与额外覆盖，返回最终环境字典；
+    /// 无副作用，仅在项目 `src` 目录存在时把它放到 `PYTHONPATH` 首位，
+    /// 避免 iCloud 把 editable `.pth` 标成隐藏后 Python 无法导入 `skydive_agent`。
+    static func launchEnvironment(
+        base: [String: String],
+        workingDirectory: String,
+        extraEnv: [String: String],
+        directoryExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> [String: String] {
+        var env = base
+        let basePath = env["PATH"] ?? "/usr/bin:/bin"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(basePath)"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        if (env["LANG"] ?? "").isEmpty {
+            env["LANG"] = "en_US.UTF-8"
+        }
+
+        let sourceDirectory = (workingDirectory as NSString).appendingPathComponent("src")
+        if directoryExists(sourceDirectory) {
+            let existing = env["PYTHONPATH"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let entries = existing.split(separator: ":").map(String.init)
+            env["PYTHONPATH"] = entries.contains(sourceDirectory)
+                ? existing
+                : (existing.isEmpty ? sourceDirectory : "\(sourceDirectory):\(existing)")
+        }
+
+        for (key, value) in extraEnv where !value.isEmpty {
+            env[key] = value
+        }
+        return env
+    }
+
+    /// 确保本地 MiniSkydive 引擎已启动：读取 WebSocket 地址、环境覆盖和超时时间，
+    /// 返回已运行、启动成功或失败状态；仅在本地端点且进程不存在时启动子进程，
+    /// 不处理远端端点，进度与错误文本仅供界面显示。
     public func ensureRunning(
         wsURL: URL,
         extraEnv: [String: String] = [:],
@@ -151,7 +201,7 @@ public final class BrainLauncher {
             return .alreadyRunning
         }
         guard let plan = Self.resolvePlan() else {
-            return .failed("Local Python runtime not found. Run ./install.sh or reinstall from the DMG.")
+            return .failed("未找到本地 Python 运行环境。请运行 ./install.sh 或重新安装 DMG。")
         }
 
         // Run first-launch bootstrap script if needed (standalone DMG)
@@ -159,16 +209,16 @@ public final class BrainLauncher {
         if let setup = plan.bootstrapScript,
            (!FileManager.default.isExecutableFile(atPath: plan.pythonExecutable)
             || !FileManager.default.fileExists(atPath: readyMarker)) {
-            onProgress?("First launch: setting up local Python & speech runtime (~30s)…")
+            onProgress?("首次启动：正在准备本地 Python 与语音运行环境（约 30 秒）…")
             let ok = await runBootstrap(scriptPath: setup, supportDir: Self.supportDirectoryURL.path)
             if !ok {
-                return .failed("Failed to initialize Python runtime. Check ~/Library/Logs/Skydive-Agent/brain.log")
+                return .failed("Python 运行环境初始化失败。请检查 ~/Library/Logs/Skydive-Agent/brain.log")
             }
         }
-        onProgress?("Starting local MiniSkydive engine…")
+        onProgress?("正在启动本地 MiniSkydive 引擎…")
 
         guard FileManager.default.isExecutableFile(atPath: plan.pythonExecutable) else {
-            return .failed("Python executable missing at \(plan.pythonExecutable)")
+            return .failed("找不到 Python 可执行文件：\(plan.pythonExecutable)")
         }
 
         let host = wsURL.host ?? "127.0.0.1"
@@ -181,6 +231,7 @@ public final class BrainLauncher {
             )
             try FileManager.default.createDirectory(at: Self.logDirectoryURL, withIntermediateDirectories: true)
             let logURL = Self.brainLogURL
+            Self.rotateLogIfNeeded(logURL)
             if !FileManager.default.fileExists(atPath: logURL.path) {
                 FileManager.default.createFile(atPath: logURL.path, contents: nil)
             }
@@ -196,19 +247,11 @@ public final class BrainLauncher {
                 "--host", host,
                 "--port", String(port),
             ]
-            var env = ProcessInfo.processInfo.environment
-            let basePath = env["PATH"] ?? "/usr/bin:/bin"
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(basePath)"
-            env["PYTHONUNBUFFERED"] = "1"
-            env["PYTHONDONTWRITEBYTECODE"] = "1"
-            env["PYTHONUTF8"] = "1"
-            env["PYTHONIOENCODING"] = "utf-8"
-            if (env["LANG"] ?? "").isEmpty {
-                env["LANG"] = "en_US.UTF-8"
-            }
-            for (k, v) in extraEnv where !v.isEmpty {
-                env[k] = v
-            }
+            let env = Self.launchEnvironment(
+                base: ProcessInfo.processInfo.environment,
+                workingDirectory: plan.workingDirectory,
+                extraEnv: extraEnv
+            )
             proc.environment = env
             proc.standardOutput = logHandle
             proc.standardError = logHandle
@@ -216,7 +259,7 @@ public final class BrainLauncher {
             try proc.run()
             lock.withLock { childProcess = proc }
         } catch {
-            return .failed("Could not launch backend: \(error.localizedDescription)")
+            return .failed("无法启动后端子进程：\(error.localizedDescription)")
         }
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -226,11 +269,11 @@ public final class BrainLauncher {
             }
             let terminated = lock.withLock { !(childProcess?.isRunning ?? false) }
             if terminated {
-                return .failed("Backend exited during startup. Check ~/Library/Logs/Skydive-Agent/brain.log")
+                return .failed("后端在启动过程中退出。请检查 ~/Library/Logs/Skydive-Agent/brain.log")
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
-        return .failed("Timed out waiting for local backend on \(host):\(port)")
+        return .failed("等待本地后端超时：\(host):\(port)")
     }
 
     public func stopIfOwned() {

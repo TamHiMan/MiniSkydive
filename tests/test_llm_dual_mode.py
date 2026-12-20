@@ -103,3 +103,38 @@ def test_fast_stream_raises_on_error_after_partial_action():
                 await anext(stream)
 
     asyncio.run(run())
+
+
+def test_complete_json_uses_non_streaming_json_control_call():
+    captured: dict = {}
+
+    def handler(request: httpx.Request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        captured.update(json.loads(request.content.decode()))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"task_domain":"regular_desktop"}'}}],
+                "usage": {"prompt_tokens": 42},
+            },
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(LLMConfig(), http_client=http)
+            return await llm.complete_json(
+                [{"role": "system", "content": "route"}, {"role": "user", "content": "hello"}],
+                max_tokens=321,
+                temperature=0.0,
+                purpose="intent_router",
+            )
+
+    result = asyncio.run(run())
+    assert captured["stream"] is False
+    assert "stream_options" not in captured
+    assert captured["response_format"] == {"type": "json_object"}
+    assert captured["max_tokens"] == 321
+    assert captured["temperature"] == 0.0
+    assert result.content == '{"task_domain":"regular_desktop"}'
+    assert result.usage["prompt_tokens"] == 42

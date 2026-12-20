@@ -31,6 +31,7 @@ from ..actions.executor import check_platform_permissions, normalize_device_targ
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..context.storage_retention import StorageRetentionPolicy
 from .console_ui import CONSOLE_HTML
 from .skydive_session import SkydiveAppSession
 
@@ -77,7 +78,11 @@ class SessionManager:
                 llm=session_llm,
                 asr=self.base.asr,
                 executor=self.base.executor if self.base._custom_executor else None,
-                history=HistoryStore(cfg.context.runs_dir, session_id=sid),
+                history=HistoryStore(
+                    cfg.context.runs_dir,
+                    session_id=sid,
+                    retention_policy=StorageRetentionPolicy.from_context(cfg.context),
+                ),
                 frame_provider=self.base._frame_provider,
             )
             self._sessions[sid] = rt
@@ -301,6 +306,24 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         target = sessions.get(_extract_session_id(req))
         n = int(req.query_params.get("lines", "80"))
         return PlainTextResponse(target.history.read_tail(max_lines=n))
+
+    async def storage_status(req: Request) -> JSONResponse:
+        """返回当前会话自动生成数据的磁盘占用与保留策略；只读，不修改任何文件。"""
+        target = sessions.get(_extract_session_id(req))
+        return JSONResponse(target.history.storage_stats())
+
+    async def storage_maintain(req: Request) -> JSONResponse:
+        """立即执行一次容量/年龄轮转；只清理 runs/ 下自动生成的旧缓存并返回最新统计。"""
+        body: dict[str, Any] = {}
+        try:
+            raw = await req.body()
+            if raw:
+                body = json.loads(raw)
+        except Exception:
+            body = {}
+        target = sessions.get(_extract_session_id(req, body))
+        report = await asyncio.to_thread(target.history.ensure_storage_capacity, force=True)
+        return JSONResponse({"ok": True, "maintenance": report, **target.history.storage_stats()})
 
     async def input_frame(req: Request) -> JSONResponse:
         body = await req.json()
@@ -571,6 +594,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/context", context_stats, methods=["GET"]),
             Route("/v1/context/clear", context_clear, methods=["POST"]),
             Route("/v1/history", history_tail, methods=["GET"]),
+            Route("/v1/storage", storage_status, methods=["GET"]),
+            Route("/v1/storage/maintain", storage_maintain, methods=["POST"]),
             Route("/v1/input/frame", input_frame, methods=["POST"]),
             Route("/v1/input/text", input_text, methods=["POST"]),
             Route("/v1/input/audio", input_audio, methods=["POST"]),

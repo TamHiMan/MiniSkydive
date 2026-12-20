@@ -47,6 +47,7 @@ https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 
 - **Real-Time Streaming (Act Before You Finish)**: Listens to your voice and watches screen changes continuously — starting actions before you finish speaking, reacting automatically when the screen updates, and stopping immediately whenever you interrupt.
 - **Fast Action &amp; Deep Planning**: Fast mode executes GUI actions and voice replies immediately without thinking delay; planning mode checks whether the task actually succeeded, recalls past screens, and runs shell tools while new frames keep recording in the background.
+- **Semantic Tool Routing & Verification**: Each new full request is first routed by the vision model from the goal, frontmost app, screenshot, context, capabilities, and sanitized app-operation memory into `overlay_annotation`, `in_app_canvas_draw`, `protected_manual`, or `regular_desktop`. The runtime enforces allow/deny verb sets, requires real canvas input plus screenshot verification for in-app drawing, and fails closed to clarification on low confidence or missing capability. Cross-session memory stores only generic sanitized app-operation experience—never chats, screenshots, or credentials.
 - **Computer Memory**: *The boundary of memory is the boundary of your computer* — breaking app silos so anything accessible on your Mac (browsers, local files, docs, chats, terminals, and IDEs) can be remembered and recalled by time range.
 
 <br />

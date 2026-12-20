@@ -85,7 +85,10 @@ class PostActionReflector:
         history_bounds: tuple[str, str] | None = None,
         session_index: str = "",
         frame_warning: str = "",
+        verification_policy: str = "",
     ) -> ReflectionReport:
+        """执行动作后的视觉验收：输入目标、动作结果、最新截图与路由验证策略，
+        返回严格反思决策；仅追加到共享记忆并调用已配置模型，不直接执行动作。"""
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
             for r in action_results
@@ -114,6 +117,7 @@ class PostActionReflector:
         else:
             bounds_note = ""
         loop_block = f"\nWARNING: {loop_note}\n" if loop_note else "\n"
+        verification_block = f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n" if verification_policy.strip() else "\n"
         reflect_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
@@ -123,6 +127,7 @@ class PostActionReflector:
             f"{frame_note}"
             f"{bounds_note}"
             f"{loop_block}"
+            f"{verification_block}"
             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
             "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
             "Otherwise write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step). "
@@ -145,14 +150,17 @@ class PostActionReflector:
         recalled: HistoryRecallResult,
         history_path: str,
         recall_index: int = 1,
+        verification_policy: str = "",
     ) -> ReflectionReport:
-        """Feed recalled past actions AND screenshots from a requested interval back to the slow model."""
+        """把历史回忆与截图送回慢模型，并保留当前路由的验证策略；仅生成下一决策，不执行动作。"""
+        verification_block = f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n" if verification_policy.strip() else "\n"
         recall_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
             f"Goal: {goal}\n"
             f"[RECALLED HISTORY FROM {history_path}]\n"
             f"{recalled.format_text()}\n"
+            f"{verification_block}"
             "Use the recalled operations and attached historical screenshots above to decide the actual task status, "
             "run another `recall_history ...` / `run_bash ...` if needed, or emit a concrete next_action_plan. "
             "Keep reasoning concise and emit strict JSON immediately with exact keys: task_completed, should_continue, next_action_plan."
@@ -175,14 +183,17 @@ class PostActionReflector:
         memory: SharedKVCacheMemory32K,
         bash_result: BashExecResult,
         tool_index: int = 1,
+        verification_policy: str = "",
     ) -> ReflectionReport:
-        """Feed slow-model bash stdout/stderr/exit_code back into the shared append-only memory."""
+        """把受控 bash 结果送回慢模型，并保留当前路由验证策略；仅追加记忆与返回决策，不修改系统。"""
+        verification_block = f"\n[ROUTE VERIFICATION POLICY]\n{verification_policy.strip()}\n" if verification_policy.strip() else "\n"
         bash_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
             f"Goal: {goal}\n"
             f"[BASH TOOL RESULT]\n"
             f"{bash_result.format_text()}\n"
+            f"{verification_block}"
             "Use the command result above to decide whether the goal is now complete, invoke another `run_bash ...` / `recall_history ...`, "
             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."

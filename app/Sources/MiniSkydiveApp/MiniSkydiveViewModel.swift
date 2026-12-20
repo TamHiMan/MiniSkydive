@@ -24,7 +24,7 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var connection: ConnectionStatus = .offline
     @Published var connectionNote: String? = nil
     @Published var phase: AgentPhase = .idle
-    @Published var phaseLabel: String = "Listening"
+    @Published var phaseLabel: String = "聆听中"
     @Published var phaseDetail: String? = nil
     @Published var liveEnabled: Bool = true
     @Published var isSpeaking: Bool = false
@@ -73,6 +73,9 @@ final class MiniSkydiveViewModel: ObservableObject {
 
     @Published var configBanner: String? = nil
     @Published var isSavingConfig: Bool = false
+    @Published var storageStats: BackendStorageStats? = nil
+    @Published var storageBanner: String? = nil
+    @Published var isMaintainingStorage: Bool = false
 
     // Multi-device target (macOS Desktop vs Android Phone via ADB)
     @Published var deviceTarget: String = "auto"
@@ -190,11 +193,13 @@ final class MiniSkydiveViewModel: ObservableObject {
         brainLauncher.stopIfOwned()
     }
 
+    /// 读取已保存配置并连接本地引擎：把模型、ASR 与密钥注入子进程环境后建立会话；
+    /// 只向回环地址传参并更新界面状态，不修改配置，远端地址不会启动本地引擎。
     func bootAndConnect() {
         let wsURL = parsedWSURL
         session.updateEndpoint(wsURL)
         connection = .connecting
-        connectionNote = "Starting local runtime..."
+        connectionNote = "正在启动本地运行环境…"
 
         var env: [String: String] = [:]
         if let savedURL = defaults.string(forKey: "ms.saved.llmBaseURL"), !savedURL.isEmpty {
@@ -261,6 +266,30 @@ final class MiniSkydiveViewModel: ObservableObject {
         hasSavedASRToken = cfg.asrHasToken || (KeychainStore.load(account: asrKeyAccount) != nil)
     }
 
+    /// 从本地后端刷新自动生成数据的磁盘占用；无输入，只更新界面，不修改任何历史文件。
+    func refreshStorageStats() async {
+        if let stats = await SkydiveSessionClient.fetchStorageStats(wsURL: parsedWSURL) {
+            storageStats = stats
+        }
+    }
+
+    /// 请求后端立即按年龄/容量清理旧截图与历史；更新占用并显示结果，不触碰源码、模型或凭据。
+    func maintainHistoryStorage() {
+        guard !isMaintainingStorage else { return }
+        isMaintainingStorage = true
+        storageBanner = nil
+        Task {
+            let stats = await SkydiveSessionClient.maintainStorage(wsURL: parsedWSURL)
+            self.isMaintainingStorage = false
+            if let stats {
+                self.storageStats = stats
+                self.storageBanner = "已按保留策略完成自动清理"
+            } else {
+                self.storageBanner = "清理失败：后端暂时不可用"
+            }
+        }
+    }
+
     private var backendHTTPBase: URL {
         var comps = URLComponents(url: parsedWSURL, resolvingAgainstBaseURL: false) ?? URLComponents()
         comps.scheme = (comps.scheme == "wss") ? "https" : "http"
@@ -317,6 +346,8 @@ final class MiniSkydiveViewModel: ObservableObject {
         return String(String.UnicodeScalarView(scalars))
     }
 
+    /// 保存并热应用视觉模型与语音识别配置；密钥只交给本地凭据存储和安全子进程环境，
+    /// 不写入普通配置或日志。空输入保持原值，清理标志只作用于对应密钥。
     func applyConfig(clearLLMToken: Bool = false, clearASRToken: Bool = false) {
         llmBaseURL = Self.sanitizeASCIIIdentifier(llmBaseURL)
         llmModel = Self.sanitizeASCIIIdentifier(llmModel)
@@ -379,9 +410,9 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.defaults.set(updated.asrMode, forKey: "ms.saved.asrMode")
                 self.defaults.set(updated.asrEndpoint, forKey: "ms.saved.asrEndpoint")
                 self.defaults.set(updated.asrModel, forKey: "ms.saved.asrModel")
-                self.configBanner = "Saved & applied"
+                self.configBanner = "已保存并应用"
             case .failure(let err):
-                self.configBanner = "Save failed: \(err.localizedDescription)"
+                self.configBanner = "保存失败：\(err.localizedDescription)"
             }
         }
     }
@@ -684,6 +715,8 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
         }
     }
 
+    /// 处理会话错误：按错误码分流权限提示或气泡提示，输入只读文本，无返回值；
+    /// 仅更新界面，不记录原始错误文本以外的敏感信息，权限类错误交给权限条呈现。
     nonisolated func sessionDidReceiveError(code: String, message: String) {
         Task { @MainActor in
             self.refreshPermissions()
@@ -693,7 +726,7 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
             }
             let cleanMsg = message.trimmingCharacters(in: .whitespacesAndNewlines)
             self.presentBubble(
-                LiveBubble(text: cleanMsg.isEmpty ? "Request failed" : cleanMsg, isTranscript: false, isFinal: true, usesScreenCaption: false),
+                LiveBubble(text: cleanMsg.isEmpty ? "请求失败" : cleanMsg, isTranscript: false, isFinal: true, usesScreenCaption: false),
                 autoDismissAfter: 9.0
             )
         }

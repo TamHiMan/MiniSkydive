@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -22,6 +23,11 @@ from pathlib import Path
 from typing import Any
 
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
+from .storage_retention import (
+    StorageRetentionPolicy,
+    maintain_history_storage,
+    storage_usage,
+)
 
 _LINE_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\]")
 _SCREENSHOT_RE = re.compile(
@@ -269,6 +275,7 @@ class HistoryStore:
         session_id: str | None = None,
         *,
         include_legacy_sessions: bool = False,
+        retention_policy: StorageRetentionPolicy | None = None,
     ):
         self.session_id = session_id or (
             datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -291,6 +298,10 @@ class HistoryStore:
         self._event_seq = 0
         self._entry_cache: dict[str, tuple[int, int, list[tuple[datetime, list[str], Path]]]] = {}
         self.last_frame_seq: int = 0
+        self._io_lock = threading.RLock()
+        self._retention_policy = retention_policy or StorageRetentionPolicy.from_env()
+        self._frames_since_storage_prune = 0
+        self.last_storage_report: dict[str, Any] | None = None
         if not self.history_path.exists():
             self._append_line(
                 f"=== SKYDIVE-AGENT SESSION {self.session_id} STARTED AT {format_ts()} ==="
@@ -300,6 +311,7 @@ class HistoryStore:
             self._append_line(
                 f"=== SKYDIVE-AGENT SESSION {self.session_id} RESUMED AT {format_ts()} ==="
             )
+        self.ensure_storage_capacity(force=True)
 
     @staticmethod
     def _scan_max_frame_seq(path: Path) -> int:
@@ -316,8 +328,9 @@ class HistoryStore:
         return max_seq
 
     def _append_line(self, line: str) -> None:
-        with self.history_path.open("a", encoding="utf-8") as fh:
-            fh.write(line.rstrip("\n") + "\n")
+        with self._io_lock:
+            with self.history_path.open("a", encoding="utf-8") as fh:
+                fh.write(line.rstrip("\n") + "\n")
 
     def _append_event(self, kind: str, *, ts: float | None = None, **fields: Any) -> None:
         self._event_seq += 1
@@ -329,37 +342,62 @@ class HistoryStore:
             "kind": kind,
             **fields,
         }
-        with self.events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        with self._io_lock:
+            with self.events_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def save_frame(self, frame: ScreenFrame, *, label: str = "frame") -> ScreenFrame:
-        stamp = datetime.fromtimestamp(frame.ts).strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        ext = "png" if "png" in frame.mime_type.lower() else "jpg"
-        fname = f"seq_{frame.seq:04d}_{label}_{stamp}.{ext}"
-        fpath = self.frames_dir / fname
-        fpath.write_bytes(frame.jpeg_bytes)
-        rel = f"frames/{fname}"
-        self._append_line(
-            f"[{frame.ts_str}] [SCREENSHOT:{label}] seq={frame.seq} size={frame.width}x{frame.height} file={rel}"
-        )
-        self._append_event(
-            "screenshot",
-            ts=frame.ts,
-            label=label,
-            seq=frame.seq,
-            width=frame.width,
-            height=frame.height,
-            file=rel,
-        )
-        return ScreenFrame(
-            jpeg_bytes=frame.jpeg_bytes,
-            width=frame.width,
-            height=frame.height,
-            seq=frame.seq,
-            ts=frame.ts,
-            mime_type=frame.mime_type,
-            saved_path=str(fpath),
-        )
+        with self._io_lock:
+            stamp = datetime.fromtimestamp(frame.ts).strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            ext = "png" if "png" in frame.mime_type.lower() else "jpg"
+            fname = f"seq_{frame.seq:04d}_{label}_{stamp}.{ext}"
+            fpath = self.frames_dir / fname
+            fpath.write_bytes(frame.jpeg_bytes)
+            rel = f"frames/{fname}"
+            self._append_line(
+                f"[{frame.ts_str}] [SCREENSHOT:{label}] seq={frame.seq} size={frame.width}x{frame.height} file={rel}"
+            )
+            self._append_event(
+                "screenshot",
+                ts=frame.ts,
+                label=label,
+                seq=frame.seq,
+                width=frame.width,
+                height=frame.height,
+                file=rel,
+            )
+            saved = ScreenFrame(
+                jpeg_bytes=frame.jpeg_bytes,
+                width=frame.width,
+                height=frame.height,
+                seq=frame.seq,
+                ts=frame.ts,
+                mime_type=frame.mime_type,
+                saved_path=str(fpath),
+            )
+            self._frames_since_storage_prune += 1
+            if self._frames_since_storage_prune >= self._retention_policy.prune_every_frames:
+                self.ensure_storage_capacity()
+            return saved
+
+    def ensure_storage_capacity(self, *, force: bool = False) -> dict[str, Any]:
+        """按保留策略轮转自动生成的截图与历史；输入是否强制，返回清理报告；
+        仅在达到帧间隔或 force=True 时执行，写盘发生在 runs/ 内部，不触碰用户源文件。"""
+        with self._io_lock:
+            if not force and self._frames_since_storage_prune < self._retention_policy.prune_every_frames:
+                return self.last_storage_report or {}
+            report = maintain_history_storage(self.runs_root, policy=self._retention_policy)
+            self._frames_since_storage_prune = 0
+            self.last_storage_report = report.to_dict()
+            return self.last_storage_report
+
+    def storage_stats(self) -> dict[str, Any]:
+        """返回 runs/ 占用与当前保留策略；只读，供界面和本地 API 展示。"""
+        return {
+            **storage_usage(self.runs_root),
+            "policy": self._retention_policy.public_dict(),
+            "last_maintenance": self.last_storage_report,
+        }
 
     def log_user_input(self, text: str, *, source: str, ts: float | None = None) -> None:
         self._append_line(f"[{format_ts(ts)}] [USER:{source}] {text}")

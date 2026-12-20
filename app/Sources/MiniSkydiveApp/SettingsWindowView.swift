@@ -6,10 +6,10 @@ struct SettingsWindowView: View {
     @ObservedObject var vm: MiniSkydiveViewModel
 
     enum SectionTab: String, CaseIterable, Identifiable {
-        case api = "API & Model"
-        case general = "General"
-        case permissions = "Permissions"
-        case shortcuts = "Shortcuts"
+        case api = "API 与模型"
+        case general = "通用"
+        case permissions = "权限"
+        case shortcuts = "快捷键"
 
         var id: String { rawValue }
         var icon: (String, Color) {
@@ -61,47 +61,47 @@ struct SettingsWindowView: View {
 
     private var apiTab: some View {
         Form {
-            Section("Vision Reasoning LLM (OpenAI-Compatible)") {
-                TextField("API Base URL", text: $vm.llmBaseURL)
+            Section("视觉推理大模型（OpenAI 兼容）") {
+                TextField("API 基础地址", text: $vm.llmBaseURL)
                     .font(.system(.body, design: .monospaced))
-                TextField("Vision Model", text: $vm.llmModel)
+                TextField("视觉模型", text: $vm.llmModel)
                     .font(.system(.body, design: .monospaced))
                 HStack {
                     SecureField(
-                        vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
+                        vm.hasSavedLLMToken ? "已保存（输入可替换）" : "API Key（sk-…）",
                         text: $vm.llmTokenInput
                     )
                     .font(.system(.body, design: .monospaced))
                     if vm.hasSavedLLMToken {
-                        Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                        Button("清除") { vm.applyConfig(clearLLMToken: true) }
                     }
                 }
             }
 
-            Section("Speech Recognition") {
-                Picker("Engine", selection: $vm.asrMode) {
-                    Text("Local").tag("local")
-                    Text("Custom API").tag("http")
+            Section("语音识别") {
+                Picker("识别引擎", selection: $vm.asrMode) {
+                    Text("本地").tag("local")
+                    Text("自定义 API").tag("http")
                 }
                 .pickerStyle(.segmented)
 
                 if vm.asrMode == "local" {
-                    Text("On-device speech recognition — works offline with no API key required.")
+                    Text("本机离线语音识别，无需 API Key。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
-                    TextField("ASR Endpoint", text: $vm.asrEndpoint)
+                    TextField("ASR 接口地址", text: $vm.asrEndpoint)
                         .font(.system(.body, design: .monospaced))
-                    TextField("ASR Model", text: $vm.asrModel)
+                    TextField("ASR 模型", text: $vm.asrModel)
                         .font(.system(.body, design: .monospaced))
                     HStack {
                         SecureField(
-                            vm.hasSavedASRToken ? "Saved (enter to replace)" : "API Key",
+                            vm.hasSavedASRToken ? "已保存（输入可替换）" : "API Key",
                             text: $vm.asrTokenInput
                         )
                         .font(.system(.body, design: .monospaced))
                         if vm.hasSavedASRToken {
-                            Button("Clear") { vm.applyConfig(clearASRToken: true) }
+                            Button("清除") { vm.applyConfig(clearASRToken: true) }
                         }
                     }
                 }
@@ -111,10 +111,10 @@ struct SettingsWindowView: View {
                 HStack {
                     if let banner = vm.configBanner {
                         Text(banner)
-                            .foregroundStyle(banner.hasPrefix("Saved") ? .green : .red)
+                            .foregroundStyle(banner.hasPrefix("已保存") ? .green : .red)
                     }
                     Spacer()
-                    Button(vm.isSavingConfig ? "Applying…" : "Save & Apply") {
+                    Button(vm.isSavingConfig ? "正在应用…" : "保存并应用") {
                         vm.applyConfig()
                     }
                     .buttonStyle(.borderedProminent)
@@ -126,78 +126,78 @@ struct SettingsWindowView: View {
 
     private var generalTab: some View {
         Form {
-            Section("Runtime Connection") {
-                TextField("Backend WebSocket URL", text: $vm.brainWSURL)
+            Section("运行连接") {
+                TextField("后端 WebSocket 地址", text: $vm.brainWSURL)
                     .font(.system(.body, design: .monospaced))
                 HStack {
-                    Text("Status: \(vm.connection.rawValue.capitalized)")
+                    Text("状态：\(vm.connection.displayTitle)")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Reconnect") { vm.bootAndConnect() }
+                    Button("重新连接") { vm.bootAndConnect() }
                 }
             }
 
-            Section("Control Target (Desktop & Phone)") {
-                Picker("Target Device", selection: Binding(
+            Section("控制目标（桌面与手机）") {
+                Picker("目标设备", selection: Binding(
                     get: { vm.deviceTarget },
                     set: { vm.applyDeviceTarget(target: $0) }
                 )) {
-                    Text("macOS Desktop").tag("auto")
-                    Text("Android Phone (ADB)").tag("android")
+                    Text("macOS 桌面").tag("auto")
+                    Text("Android 手机（ADB）").tag("android")
                 }
                 .pickerStyle(.segmented)
 
                 if vm.deviceTarget == "android" {
                     HStack {
-                        TextField("ADB Serial (blank = auto first USB/Wi-Fi phone)", text: $vm.adbSerial)
+                        TextField("ADB 序列号（留空自动选择）", text: $vm.adbSerial)
                             .font(.system(.body, design: .monospaced))
                             .onSubmit { vm.applyDeviceTarget() }
-                        Button("Refresh ADB") {
+                        Button("刷新 ADB") {
                             Task { await vm.syncDeviceFromBackend(scanADB: true) }
                         }
-                        Button("Open Live Phone Mirror") {
+                        Button("打开手机实时镜像") {
                             vm.openPhoneConsole()
                         }
                         .buttonStyle(.borderedProminent)
                     }
                     if !vm.adbDevices.isEmpty {
-                        Text("Detected ADB devices: \(vm.adbDevices.joined(separator: ", "))")
+                        Text("检测到的 ADB 设备：\(vm.adbDevices.joined(separator: "、"))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Connect an Android phone with USB Debugging enabled (or `adb connect <ip>:5555`). Speak into your Mac mic to control the phone.")
+                        Text("请连接已开启 USB 调试的 Android 手机，或执行 `adb connect <IP>:5555`。之后可直接通过 Mac 麦克风语音控制手机。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            Section("Behavior") {
-                Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
-                Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
-                Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
+            Section("行为") {
+                Toggle("允许桌面控制（驱动模式）", isOn: $vm.driveMode)
+                Toggle("将简短回复与语音转写显示在底部字幕", isOn: $vm.routeRepliesToCaptions)
+                Toggle("允许模型看到 MiniSkydive 自身窗口", isOn: $vm.letModelSeeOwnWindow)
             }
         }
     }
 
     private var permissionsTab: some View {
         Form {
-            Section("macOS Privacy & Security") {
+            Section("macOS 隐私与安全性") {
                 permissionRow(
-                    title: "Screen Recording",
-                    detail: "Required for live vision context and proactive screen watch.",
+                    title: "屏幕录制",
+                    detail: "用于实时视觉理解和持续监测屏幕变化。",
                     granted: vm.hasScreenPermission,
                     action: { vm.requestScreenPermission() }
                 )
                 permissionRow(
-                    title: "Accessibility",
-                    detail: "Required to click, type, scroll, and execute shortcuts on macOS.",
+                    title: "辅助功能",
+                    detail: "用于在 macOS 上点击、输入、滚动和执行快捷键。",
                     granted: vm.hasAccessibilityPermission,
                     action: { vm.requestAccessibilityPermission() }
                 )
                 permissionRow(
-                    title: "Microphone",
-                    detail: "Required for 7×24 real-time streaming voice input.",
+                    title: "麦克风",
+                    detail: "用于持续的实时语音输入。",
                     granted: vm.hasMicPermission,
                     action: { vm.requestMicPermission() }
                 )
@@ -205,14 +205,14 @@ struct SettingsWindowView: View {
 
             Section {
                 HStack(spacing: 12) {
-                    Button("Refresh Status") {
+                    Button("刷新状态") {
                         vm.refreshPermissions()
                     }
-                    Button("Relaunch App") {
+                    Button("重新启动 App") {
                         vm.relaunchApp()
                     }
                 }
-                Text("Tip: After replacing MiniSkydive with a newer build, if a switch in System Settings already shows ON but isn't recognized, select MiniSkydive, click '−' to remove it, then '+' to re-add it.")
+                Text("提示：更新 MiniSkydive 后，如果“系统设置”里的开关已打开但仍未被识别，请选中 MiniSkydive，点“−”移除，再点“+”重新添加。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -227,10 +227,10 @@ struct SettingsWindowView: View {
             }
             Spacer()
             if granted {
-                Label("Granted", systemImage: "checkmark.circle.fill")
+                Label("已授权", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             } else {
-                Button("Grant…", action: action)
+                Button("授权…", action: action)
                     .buttonStyle(.borderedProminent)
             }
         }
@@ -238,12 +238,12 @@ struct SettingsWindowView: View {
 
     private var shortcutsTab: some View {
         Form {
-            Section("Global Shortcuts") {
-                shortcutRow("⌃Space", "Mute / resume 7×24 live voice listening")
-                shortcutRow("⌥Space", "Show or hide the Floating Companion Bar")
-                shortcutRow("⌥D", "Toggle interactive Metal screen drawing mode")
-                shortcutRow("Esc", "Clear screen ink / stop the current task")
-                shortcutRow("Esc × 2", "Pause 7×24 voice & screen watch immediately")
+            Section("全局快捷键") {
+                shortcutRow("⌃Space", "静音 / 恢复实时语音监听")
+                shortcutRow("⌥Space", "显示或隐藏悬浮助手栏")
+                shortcutRow("⌥D", "开启或关闭屏幕绘制模式")
+                shortcutRow("Esc", "清除屏幕笔迹 / 停止当前任务")
+                shortcutRow("Esc × 2", "立即暂停语音与屏幕监听")
             }
         }
     }

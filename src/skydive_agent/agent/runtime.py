@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import io
 import math
+import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -32,15 +33,29 @@ from ..actions.parser import LineActionParser, match_instant_clear, match_instan
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
+from ..context.app_memory import AppOperationMemory
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
+from ..context.storage_retention import StorageRetentionPolicy
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import SHARED_SYSTEM_PROMPT
 from .reflector import PostActionReflector
+from .router import (
+    CLARIFICATION_VERBS,
+    IN_APP_DRAWING_VERBS,
+    IntentRouter,
+    RouteDecision,
+)
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+_DRAWING_OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption"})
+_PROTECTED_INPUT_APP_NAMES = frozenset({"wechat", "weixin", "微信", "com.tencent.xinwechat"})
+_PROTECTED_INPUT_VERBS = frozenset({
+    "move", "click", "double_click", "right_click", "drag", "scroll",
+    "type", "press", "hotkey", "stroke", "circle", "ellipse", "mouse_down", "mouse_up",
+})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
@@ -48,6 +63,176 @@ _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
+
+_DRAWING_APP_RE = re.compile(
+    r"(freeform|无边记|apple\s+notes|notes\s+app|备忘录|preview|预览|白板|画板|画布|画图软件|绘图软件|"
+    r"procreate|goodnotes|notability|photoshop|figma|excalidraw|sketchbook|concepts|"
+    r"pixelmator|affinity|illustrator|krita|gimp)",
+    re.IGNORECASE,
+)
+_DRAWING_VERB_RE = re.compile(
+    r"((?<![漫动插])画(?![板布面图笔])|绘制|描绘|涂鸦|"
+    r"(?:用|使用|点击|选择|切换).{0,10}(?:画笔|笔刷|钢笔)|"
+    r"\b(?:draw|drawing|sketch|sketching|doodle|doodling|paint|painting|illustrate|illustrating)\b|"
+    r"\b(?:pen|pencil|brush|marker)\s+tool\b|"
+    r"\b(?:use|using|with)\s+(?:the\s+|its\s+|a\s+|own\s+|real\s+)?(?:pen|pencil|brush|marker)\b)",
+    re.IGNORECASE,
+)
+_OVERLAY_TARGET_RE = re.compile(
+    r"(在屏幕上|屏幕上面|屏幕浮层|桌面浮层|透明浮层|圈出|高亮|标注|字幕|"
+    r"箭头|指向|around\s+(?:this|the)|highlight|annotat|\barrow\b|\bpointing\s+to\b|"
+    r"\bsticky\s+note\b|\boverlay\b|\bcaption\b|\bsubtitle\b|\bon[- ]?screen\b)",
+    re.IGNORECASE,
+)
+_STRONG_REAL_DRAWING_RE = re.compile(
+    r"((?:用|使用).{0,10}(?:画笔|笔刷|钢笔)|(?:点击|选择|切换).{0,8}(?:画笔|笔刷|钢笔)|"
+    r"\b(?:use|using|with)\s+(?:the\s+|its\s+|a\s+)?(?:pen|pencil|brush|marker)\b|"
+    r"\b(?:its|own|real|native|app'?s)\s+(?:pen|pencil|brush|marker)\b|"
+    r"保存|存储|可编辑|\bsave\b|\bsaved\b|\beditable\b)",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(
+    r"(不要|别|禁止|不得|不用|不使用|勿|\bdo\s+not\b|\bdon't\b|\bnever\b|\bwithout\b|\bnot\s+to\b)",
+    re.IGNORECASE,
+)
+
+
+def _frontmost_application_name() -> str:
+    """返回当前最前台 App 的本地化名称；仅在 macOS 可查询，失败时返回空字符串且无副作用。"""
+    try:
+        from AppKit import NSWorkspace
+
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        return str(app.localizedName() or "") if app is not None else ""
+    except Exception:
+        return ""
+
+
+def _negates_in_app_drawing(text: str) -> bool:
+    """判断目标是否明确否定在绘图 App 内绘制：输入规范化目标文本，输出布尔值且无副作用；
+    按分句检查否定词、绘图 App 与绘制动作是否出现在同一子句中。"""
+    for clause in re.split(r"[;；,，。.!?！？\n]+", text):
+        if _NEGATION_RE.search(clause) and _DRAWING_APP_RE.search(clause) and _DRAWING_VERB_RE.search(clause):
+            return True
+    return False
+
+
+def goal_requires_in_app_drawing(goal: str, *, frontmost_app: str = "") -> bool:
+    """判断用户是否要求在绘图软件内真实落笔：输入用户目标和可选前台 App 名，
+    输出布尔值且无副作用；明确的屏幕标注/圈出/高亮仍走浮层，否定浮层的
+    “在绘图软件里用画笔并保存”请求则必须走软件内真实鼠标事件。"""
+    text = (goal or "").strip().casefold()
+    if not text:
+        return False
+    if _negates_in_app_drawing(text):
+        return False
+    strong_real_intent = bool(_STRONG_REAL_DRAWING_RE.search(text))
+    drawing_intent = bool(_DRAWING_VERB_RE.search(text)) or strong_real_intent
+    if not drawing_intent:
+        return False
+    app_named_in_goal = bool(_DRAWING_APP_RE.search(text))
+    if app_named_in_goal:
+        return True
+    if not _DRAWING_APP_RE.search((frontmost_app or "").casefold()):
+        return False
+    if _OVERLAY_TARGET_RE.search(text) and not strong_real_intent:
+        return False
+    return True
+
+
+def _forbidden_overlay_reason(goal: str, cmd: ActionCommand, frontmost_app: str) -> str | None:
+    """阻止绘图软件任务误用透明浮层：输入用户目标、待执行命令和前台 App 名；
+    无副作用，命中时仅返回可反馈给模型的错误文本，其他命令返回 None。"""
+    if cmd.verb.lower() not in _DRAWING_OVERLAY_VERBS:
+        return None
+    if not goal_requires_in_app_drawing(goal, frontmost_app=frontmost_app):
+        return None
+    return (
+        "overlay_forbidden_for_in_app_drawing: user requested drawing inside a drawing app; "
+        "use only real in-app mouse input such as stroke, uncolored circle/ellipse, drag, "
+        "mouse_down, and mouse_up. Do not use MiniSkydive overlay pen/marker/label/caption "
+        "or colored circle/ellipse."
+    )
+
+
+def is_protected_input_app(app_name: str) -> bool:
+    """判断 App 名称是否属于禁止自动注入鼠标键盘的受保护应用；输入名称字符串，
+    输出布尔值且无副作用，当前覆盖个人微信的中英文名称与 Weixin 标识。"""
+    normalized = re.sub(r"\s+", " ", (app_name or "").strip()).casefold()
+    return normalized in _PROTECTED_INPUT_APP_NAMES
+
+
+def _forbidden_protected_input_reason(cmd: ActionCommand, frontmost_app: str) -> str | None:
+    """保护微信免受合成输入：输入待执行命令与当前前台 App 名，无副作用；
+    仅在微信前台且命令会注入鼠标/键盘输入时返回固定错误，其他情况返回 None。"""
+    if cmd.verb.lower() not in _PROTECTED_INPUT_VERBS:
+        return None
+    if not is_protected_input_app(frontmost_app):
+        return None
+    return (
+        "protected_app_input_blocked: WeChat is protected from synthetic mouse and keyboard input "
+        "to avoid crashes. Do not retry click, drag, scroll, type, press, stroke, or touch actions there. "
+        "Tell the user to perform the WeChat interaction manually or use an official WeChat API."
+    )
+
+
+def _route_policy_block(route: RouteDecision) -> str:
+    """把语义路由结果转成快执行器提示块；输入不可变路由决策，输出固定文本且无副作用。"""
+    allowed = ", ".join(sorted(route.allowed_verbs)) or "(none)"
+    forbidden = ", ".join(sorted(route.forbidden_verbs)) or "(none)"
+    return (
+        "\n[SEMANTIC ROUTE — runtime enforced]\n"
+        f"task_domain: {route.task_domain}\n"
+        f"target_app: {route.target_app or '(infer from screenshot)'}\n"
+        f"allowed_verbs: {allowed}\n"
+        f"forbidden_verbs: {forbidden}\n"
+        f"needs_confirmation: {str(route.needs_confirmation).lower()}\n"
+        f"requires_canvas_verification: {str(route.requires_canvas_verification).lower()}\n"
+        f"requires_save_verification: {str(route.requires_save_verification).lower()}\n"
+        f"reason: {route.reason}\n"
+        "Follow this route. If task_domain is ask_clarification, emit only one concise `say` question and `done`; do not act. "
+        "If in_app_canvas_draw, use only the target app's real drawing tools; overlay commands are runtime-blocked."
+    )
+
+
+def _route_policy_error(route: RouteDecision, cmd: ActionCommand) -> str | None:
+    """校验命令是否符合语义路由白/黑名单；输入路由与待执行命令，输出固定错误或 None；无副作用。"""
+    verb = cmd.verb.lower()
+    if verb in route.forbidden_verbs or (route.allowed_verbs and verb not in route.allowed_verbs):
+        return (
+            f"route_policy_blocked:{route.task_domain}: `{verb}` is not allowed for this route. "
+            "Do not retry it; choose a verb from the route's allowed_verbs or ask the user for clarification."
+        )
+    return None
+
+
+def _route_verification_policy(route: RouteDecision, *, real_canvas_input_ok: bool) -> str:
+    """生成慢模型验收指令；输入路由与是否已有真实画布输入，输出文本且无副作用。"""
+    if route.task_domain == "in_app_canvas_draw":
+        text = (
+            "This is a real in-app canvas drawing task. MiniSkydive overlay ink is forbidden and cannot count as success. "
+            "A successful tool return is not proof: inspect the latest screenshot for marks actually present inside the target app's canvas. "
+            f"Evidence of at least one successful real in-app drawing command: {'yes' if real_canvas_input_ok else 'no'}. "
+            "If no real canvas change is visible, set task_completed=false and plan the concrete brush/canvas correction."
+        )
+        if route.requires_save_verification:
+            text += (
+                " The user requested preservation/save: confirm the save action or saved document state before claiming completion; "
+                "do not accept transient or overlay-only marks."
+            )
+        return text
+    if route.task_domain == "overlay_annotation":
+        return (
+            "This is an overlay-only annotation task. Transparent HUD ink is excluded from screenshots by design; "
+            "judge command success and the user-visible explanation, and do not claim it was saved into an app document."
+        )
+    if route.task_domain == "protected_manual":
+        return (
+            "This is a protected/manual task. Synthetic input is forbidden; only observation, safe opening and a manual handoff message are valid."
+        )
+    if route.task_domain == "ask_clarification":
+        return "The semantic route requires clarification; no GUI mutation or drawing action is valid until the user answers."
+    return ""
 
 
 class SkyDiveRuntime:
@@ -70,9 +255,13 @@ class SkyDiveRuntime:
                 self.cfg.context.runs_dir,
                 session_id=self.cfg.context.desktop_memory_id,
                 include_legacy_sessions=True,
+                retention_policy=StorageRetentionPolicy.from_context(self.cfg.context),
             )
         else:
-            self.history = HistoryStore(self.cfg.context.runs_dir)
+            self.history = HistoryStore(
+                self.cfg.context.runs_dir,
+                retention_policy=StorageRetentionPolicy.from_context(self.cfg.context),
+            )
         self._owns_llm = llm is None
         self._owns_asr = asr is None
         self.llm: DualModeLLM = llm or UnifiedDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
@@ -82,6 +271,16 @@ class SkyDiveRuntime:
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.memory = SharedKVCacheMemory32K(SHARED_SYSTEM_PROMPT, self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
+        self.app_memory: AppOperationMemory | None = (
+            AppOperationMemory(self.history.runs_root)
+            if self.cfg.agent.app_memory_enabled
+            else None
+        )
+        self.router = IntentRouter(
+            self.llm,
+            confidence_threshold=self.cfg.agent.routing_confidence_threshold,
+            app_memory=self.app_memory,
+        )
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
 
@@ -103,6 +302,8 @@ class SkyDiveRuntime:
         self._prefill_task: asyncio.Task[None] | None = None
         self._server_len_checked: bool = False
         self._current_goal: str | None = None
+        self._active_route: RouteDecision | None = None
+        self._route_frontmost_app: str = ""
         self._state: str = "idle"
         self._cancel_event = asyncio.Event()
         self._resume_event = asyncio.Event()
@@ -293,6 +494,8 @@ class SkyDiveRuntime:
             "asr_model": self.cfg.asr.model,
             "dry_run": self.cfg.agent.dry_run,
             "auto_capture_screen": self.cfg.agent.auto_capture_screen,
+            "semantic_routing": bool(self.cfg.agent.semantic_routing),
+            "app_memory_enabled": bool(self.app_memory is not None),
             "device_target": normalize_device_target(self.cfg.agent.device_target),
             "executor": type(self.executor).__name__,
             "permissions": self._check_permissions(),
@@ -326,6 +529,105 @@ class SkyDiveRuntime:
             adb_serial=self.cfg.agent.adb_serial,
             adb_path=self.cfg.agent.adb_path,
         )
+
+    def _routing_capabilities(self) -> dict[str, bool]:
+        """收集语义路由可用的能力快照；仅读取本地权限与模型配置状态，不返回凭据内容。"""
+        perms = self._check_permissions()
+        target = self._resolved_target()
+        model_configured = bool(
+            str(self.cfg.llm.model or "").strip()
+            and str(self.cfg.llm.model or "").strip() != "your-vision-model"
+            and str(self.cfg.llm.base_url or "").strip()
+        )
+        caps: dict[str, bool] = {
+            "vision": model_configured,
+            "overlay": True,
+            "screen_recording": bool(perms.get("screen_recording", True)),
+        }
+        if target == "macos":
+            caps["accessibility"] = bool(perms.get("accessibility", False))
+        else:
+            caps["accessibility"] = True
+        return caps
+
+    async def _route_goal(self, goal: str, frame: ScreenFrame | None) -> RouteDecision | None:
+        """对新的完整用户目标执行一次语义路由；输入目标与截图，返回决策或 None；仅调用已配置模型并发出事件。"""
+        if not self.cfg.agent.semantic_routing:
+            return None
+        if not callable(getattr(self.llm, "complete_json", None)):
+            return None
+        frontmost = _frontmost_application_name()
+        context_parts = [
+            f"device_target={self._resolved_target()}",
+            f"dry_run={str(bool(self.cfg.agent.dry_run)).lower()}",
+        ]
+        if self._active_watch_items:
+            context_parts.append("active_watch_items=" + " | ".join(self._active_watch_items[-4:]))
+        decision = await self.router.route(
+            goal,
+            frontmost_app=frontmost,
+            frame=frame,
+            context_summary="; ".join(context_parts),
+            available_capabilities=self._routing_capabilities(),
+        )
+        self._active_route = decision
+        self._route_frontmost_app = frontmost
+        await self._emit(
+            "route.decision",
+            task_domain=decision.task_domain,
+            target_app=decision.target_app,
+            confidence=decision.confidence,
+            needs_confirmation=decision.needs_confirmation,
+            allowed_verbs=sorted(decision.allowed_verbs),
+            forbidden_verbs=sorted(decision.forbidden_verbs),
+            requires_canvas_verification=decision.requires_canvas_verification,
+            requires_save_verification=decision.requires_save_verification,
+            reason=decision.reason,
+            source=decision.source,
+        )
+        return decision
+
+    def _record_app_memory(
+        self,
+        route: RouteDecision | None,
+        *,
+        final_status: str,
+        steps: list[dict[str, Any]],
+    ) -> None:
+        """把一次路由的通用成败与画布验证结论写入跨会话记忆；不保存目标正文、截图或凭据。"""
+        if route is None or self.app_memory is None:
+            return
+        app_name = (route.target_app or self._route_frontmost_app or "").strip()
+        if not app_name:
+            return
+        successful_actions: list[str] = []
+        for step in steps:
+            for action in step.get("actions", []) or []:
+                if isinstance(action, dict) and action.get("ok") and action.get("verb"):
+                    verb = str(action["verb"]).lower()
+                    if verb not in {"say", "wait", "done", "noop"}:
+                        successful_actions.append(verb)
+        success = final_status == "completed"
+        self.app_memory.record_route(
+            app_name=app_name,
+            task_domain=route.task_domain,
+            success=success,
+            actions=successful_actions,
+            reason=route.reason,
+        )
+        if route.task_domain == "in_app_canvas_draw":
+            used_real = any(verb in IN_APP_DRAWING_VERBS for verb in successful_actions)
+            self.app_memory.record_canvas_verification(
+                app_name=app_name,
+                passed=success and used_real,
+                used_real_brush=used_real,
+                persisted_after_reopen=None,
+                evidence=(
+                    "reflector approved a visible real-canvas result"
+                    if success and used_real
+                    else "no verified real-canvas result"
+                ),
+            )
 
     def _capture_native_screen(self, *, max_edge: int, jpeg_quality: int, seq: int) -> ScreenFrame:
         target = self._resolved_target()
@@ -947,6 +1249,10 @@ class SkyDiveRuntime:
         else:
             initial_frame = self._latest_frame
 
+        route_decision: RouteDecision | None = None
+        if not proactive_watch and not early_partial and not instant_clear:
+            route_decision = await self._route_goal(goal, initial_frame)
+
         step = 0
         burst_steps = 0
         all_steps: list[dict[str, Any]] = []
@@ -964,6 +1270,7 @@ class SkyDiveRuntime:
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
+        canvas_drawing_state = {"real_input_ok": False}
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1159,6 +1466,9 @@ class SkyDiveRuntime:
                     )
                     recalled_history = ""
 
+                if route_decision is not None:
+                    fast_user_text += _route_policy_block(route_decision)
+
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
@@ -1217,7 +1527,42 @@ class SkyDiveRuntime:
                             step_results.append(res)
                             continue
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
-                        if cmd.verb == "wait":
+                        command_verb = cmd.verb.lower()
+                        frontmost_app = (
+                            _frontmost_application_name()
+                            if command_verb in _DRAWING_OVERLAY_VERBS or command_verb in _PROTECTED_INPUT_VERBS
+                            else ""
+                        )
+                        blocked_command_error = (
+                            _route_policy_error(route_decision, cmd)
+                            if route_decision is not None
+                            else _forbidden_overlay_reason(goal, cmd, frontmost_app)
+                        )
+                        if blocked_command_error is None:
+                            blocked_command_error = _forbidden_protected_input_reason(cmd, frontmost_app)
+                        if (
+                            blocked_command_error is None
+                            and command_verb == "done"
+                            and route_decision is not None
+                            and route_decision.requires_canvas_verification
+                            and route_decision.task_domain == "in_app_canvas_draw"
+                            and bool(IN_APP_DRAWING_VERBS & route_decision.allowed_verbs)
+                            and not canvas_drawing_state["real_input_ok"]
+                        ):
+                            blocked_command_error = (
+                                "canvas_verification_required: no successful real in-app drawing input has executed. "
+                                "Use the target app's real brush via stroke/circle/ellipse/drag/mouse_down/mouse_up; "
+                                "never substitute MiniSkydive overlay ink or claim completion."
+                            )
+                        if blocked_command_error:
+                            res = ActionResult(
+                                command=cmd,
+                                ok=False,
+                                error=blocked_command_error,
+                                elapsed_ms=0.0,
+                                simulated=False,
+                            )
+                        elif cmd.verb == "wait":
                             # Event-driven interruptible wait:
                             # - Wakes immediately (<1ms) when live speech arrives.
                             # - For visual animations, collects a compact multi-frame motion burst rather than aborting on 1 frame.
@@ -1250,6 +1595,13 @@ class SkyDiveRuntime:
                             )
                         else:
                             res = await self.executor.execute(cmd, self._latest_frame)
+                        if (
+                            res.ok
+                            and route_decision is not None
+                            and route_decision.task_domain == "in_app_canvas_draw"
+                            and command_verb in IN_APP_DRAWING_VERBS
+                        ):
+                            canvas_drawing_state["real_input_ok"] = True
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1605,6 +1957,14 @@ class SkyDiveRuntime:
                         frame_warning=post_action_stale_note,
                         history_bounds=self.history.time_bounds(),
                         session_index=self.history.session_index(),
+                        verification_policy=(
+                            _route_verification_policy(
+                                route_decision,
+                                real_canvas_input_ok=bool(canvas_drawing_state["real_input_ok"]),
+                            )
+                            if route_decision is not None
+                            else ""
+                        ),
                     )
                     burst_action_results = []
                     burst_steps = 0
@@ -1665,6 +2025,14 @@ class SkyDiveRuntime:
                                 recalled=recalled,
                                 history_path=str(self.history.history_path),
                                 recall_index=tool_rounds,
+                                verification_policy=(
+                                    _route_verification_policy(
+                                        route_decision,
+                                        real_canvas_input_ok=bool(canvas_drawing_state["real_input_ok"]),
+                                    )
+                                    if route_decision is not None
+                                    else ""
+                                ),
                             )
                         else:
                             assert bash_cmd is not None
@@ -1697,6 +2065,14 @@ class SkyDiveRuntime:
                                 memory=self.memory,
                                 bash_result=bash_res,
                                 tool_index=tool_rounds,
+                                verification_policy=(
+                                    _route_verification_policy(
+                                        route_decision,
+                                        real_canvas_input_ok=bool(canvas_drawing_state["real_input_ok"]),
+                                    )
+                                    if route_decision is not None
+                                    else ""
+                                ),
                             )
                         if report.evicted_before_call:
                             st = self.memory.stats()
@@ -1798,6 +2174,7 @@ class SkyDiveRuntime:
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                 self._schedule_background_prefill()
 
+            self._record_app_memory(route_decision, final_status=final_status, steps=all_steps)
             result = {
                 "status": final_status,
                 "goal": goal,
@@ -1805,6 +2182,16 @@ class SkyDiveRuntime:
                 "steps": all_steps,
                 "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
                 "context": self.memory.stats(),
+                "route": (
+                    {
+                        "task_domain": route_decision.task_domain,
+                        "target_app": route_decision.target_app,
+                        "confidence": route_decision.confidence,
+                        "source": route_decision.source,
+                    }
+                    if route_decision is not None
+                    else None
+                ),
             }
             if acted_any:
                 await self._emit("task.completed", status=final_status, goal=goal, total_steps=step)
@@ -1812,6 +2199,7 @@ class SkyDiveRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._record_app_memory(route_decision, final_status="error", steps=all_steps)
             await self._emit("error", message=str(exc), goal=goal, step=step)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)
@@ -1828,6 +2216,8 @@ class SkyDiveRuntime:
                 self.last_action_finished_at = time.monotonic()
             self._state = "idle"
             self._current_goal = None
+            self._active_route = None
+            self._route_frontmost_app = ""
             queued = self._pending_partial_text
             if early_partial and queued and not self._cancel_event.is_set():
                 self._pending_partial_text = None

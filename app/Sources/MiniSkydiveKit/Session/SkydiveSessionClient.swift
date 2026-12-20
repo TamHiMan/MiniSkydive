@@ -149,6 +149,56 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// 从本地后端读取自动生成数据的磁盘占用与保留策略；输入 WebSocket 地址，返回可展示统计；
+    /// 仅访问回环 HTTP，不修改文件，失败时返回 nil。
+    public static func fetchStorageStats(wsURL: URL) async -> BackendStorageStats? {
+        let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/storage")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return storageStats(from: obj)
+        } catch {
+            return nil
+        }
+    }
+
+    /// 请求本地后端立即按“时间或容量”轮转旧截图与历史并返回最新统计；只清理自动生成的 runs 数据。
+    public static func maintainStorage(wsURL: URL) async -> BackendStorageStats? {
+        let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/storage/maintain")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("{}".utf8)
+        req.timeoutInterval = 20.0
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return storageStats(from: obj)
+        } catch {
+            return nil
+        }
+    }
+
+    /// 将 /v1/storage JSON 映射为界面模型；缺失字段使用与后端一致的安全默认值。
+    private static func storageStats(from obj: [String: Any]) -> BackendStorageStats {
+        let policy = obj["policy"] as? [String: Any] ?? [:]
+        return BackendStorageStats(
+            frames: (obj["frames"] as? NSNumber)?.intValue ?? 0,
+            screenshotMB: (obj["screenshot_mb"] as? NSNumber)?.doubleValue ?? 0,
+            totalMB: (obj["total_mb"] as? NSNumber)?.doubleValue ?? 0,
+            screenshotMaxMB: (policy["screenshot_max_mb"] as? NSNumber)?.doubleValue ?? 2048,
+            screenshotMaxAgeHours: (policy["screenshot_max_age_hours"] as? NSNumber)?.doubleValue ?? 168,
+            historyMaxMB: (policy["history_max_mb"] as? NSNumber)?.doubleValue ?? 128,
+            historyMaxAgeDays: (policy["history_max_age_days"] as? NSNumber)?.doubleValue ?? 30
+        )
+    }
+
+    /// 向本地后端提交视觉模型与 ASR 配置：输入地址、模型和可选密钥，返回更新后的运行配置；
+    /// 会向回环地址发起 HTTP POST，不把密钥写入磁盘或日志，错误文本用于界面提示。
     public static func postRuntimeConfig(
         wsURL: URL,
         llmBaseURL: String,
@@ -192,7 +242,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                let msg = String(data: data, encoding: .utf8) ?? "HTTP error"
+                let msg = String(data: data, encoding: .utf8) ?? "HTTP 请求失败"
                 return .failure(NSError(domain: "MiniSkydive", code: 10, userInfo: [NSLocalizedDescriptionKey: msg]))
             }
             if let fetched = await fetchRuntimeConfig(wsURL: wsURL) {
@@ -214,12 +264,14 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     // MARK: - Internal Socket Management
 
+    /// 建立本地 WebSocket 连接：无输入，成功时发送握手并等待会话事件；
+    /// 会取消旧接收任务与连接，未启动时直接返回。
     private func openSocket() {
         guard !isStopped else { return }
         receiveTask?.cancel()
         webSocket?.cancel(with: .goingAway, reason: nil)
 
-        notifyMain { $0.sessionDidChangeConnection(.connecting, detail: "Connecting to \(self.wsURL.host ?? "127.0.0.1")") }
+        notifyMain { $0.sessionDidChangeConnection(.connecting, detail: "正在连接 \(self.wsURL.host ?? "127.0.0.1")") }
 
         sessionStartTime = CFAbsoluteTimeGetCurrent()
         audioSeq = 0
@@ -247,7 +299,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         reason: Data?
     ) {
         guard webSocketTask === self.webSocket else { return }
-        scheduleReconnect(reason: "Connection closed")
+        scheduleReconnect(reason: "连接已关闭")
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -296,6 +348,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// 处理连接中断：输入原因文本，停止音视频采集并按退避时间重连；
+    /// 仅更新回环连接状态，不修改用户配置或凭据。
     private func scheduleReconnect(reason: String) {
         guard !isStopped else { return }
         webSocket = nil
@@ -434,6 +488,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         return nil
     }
 
+    /// 解析后端 JSON 事件并分发到界面回调；输入原始文本，无返回值；
+    /// 仅处理已识别的协议消息，缺失字段使用安全默认值，不直接执行外部命令。
     private func handleIncomingJSON(_ rawText: String) {
         guard let data = rawText.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -457,7 +513,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             }
 
         case "computer.label.updated":
-            let label = (d["label"] as? String) ?? "Idle"
+                let label = (d["label"] as? String) ?? "空闲"
             let detail = d["detail"] as? String
             let phase: AgentPhase = {
                 switch label.lowercased() {
@@ -503,7 +559,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             guard let tid = d["task_id"] as? String else { return }
             let record = TaskRecord(
                 id: tid,
-                title: (d["title"] as? String) ?? "Task",
+                title: (d["title"] as? String) ?? "任务",
                 state: (d["state"] as? String) ?? "active",
                 notes: (d["notes"] as? [String]) ?? []
             )
@@ -581,7 +637,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
         case "error":
             let code = (d["code"] as? String) ?? "runtime"
-            let message = (d["message"] as? String) ?? "Unknown error"
+            let message = (d["message"] as? String) ?? "未知错误"
             notifyMain { $0.sessionDidReceiveError(code: code, message: message) }
 
         default:
