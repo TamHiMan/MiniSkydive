@@ -95,7 +95,7 @@
 | 2 测试/调试路由 | PASS | `server.py` 22 条、`asr_server.py` 3 条主路由，本轮未新增；逐项人工复核无 test/debug/mock/bypass 入口；`/v1/shutdown` 保持 loopback 门禁。 | 无。 |
 | 3 中文函数注释 | PASS | AST 覆盖 `git diff -U0` 命中的生产函数 + 未跟踪 `calculator_adapter.py` 的全部嵌套函数：共 **37** 个，中文 docstring 缺失 **0**；含 `_walk_ax.visit`、`visit`、`find_pid`、`executor_worker`、`MacOSExecutor.execute`、`_press_keys_sync`、Windows/Android `execute`。 | 人工抽查新增 `calculator_adapter.py` 全部函数含中文说明。 |
 | 4 开源与内容许可 | PASS | `.venv` 41 个发行版许可元数据全部可识别，零 unknown；无 GPL/AGPL/SSPL；无新增 Python 依赖或 Swift 外部包。 | 分发前法务复核仍建议保留。 |
-| 5 安全与漏洞 | PASS | `pip-audit 2.10.1`（离线缓存，39 个第三方依赖，排除本地 editable 自身）→ `No known vulnerabilities found`；未跟踪凭据文件；签名口令不落盘、不进 argv、不打印；`calculator_eval` 已从文本/JSON/DSML/MCP 公共解析移除，运行时仅单一纯计算意图可内部构造，非 macOS 显式拒绝；取消事件与超时错误已闭环。 | 仍保留微信受保护模式；未启用全局键鼠独占。 |
+| 5 安全与漏洞 | PASS | `pip-audit 2.10.1`（离线缓存，39 个第三方依赖，排除本地 editable 自身）→ `No known vulnerabilities found`；未跟踪凭据文件；签名口令不落盘、不进 argv、不打印；`calculator_eval` 已从文本/JSON/DSML/MCP 公共解析移除，运行时仅单一纯计算意图可内部构造，非 macOS 显式拒绝；取消事件与超时错误已闭环。 | 本轮未新增或改动微信专用硬保护（历史 17:02 已按用户授权移除，普通桌面输入路径未变）；未启用全局键鼠独占。 |
 
 ## 独立 QC 与主代理接管记录
 
