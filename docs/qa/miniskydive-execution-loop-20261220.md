@@ -12,7 +12,7 @@
 2. 慢思考被允许在 `regular_desktop` 中调用 `run_bash osascript/System Events/screencapture/swift CoreGraphics`，把普通 GUI 任务变成最多 12 轮 shell 诊断；命令夹带解释性文字时还多次出现 `/bin/sh` 语法错误。
 3. 模型最终返回非空坏 JSON，反思器直接 `should_continue=false`；运行时以 `paused` 静默结束，没有向用户说明未完成。
 
-另有一个独立环境事实：Computer Use 实测 WeChat 进程存在 `Weixin` 窗口壳，但 AX 无内部控件、窗口截图全白；MiniSkydive 同一时段的全屏帧中也没有可见微信内容。目标窗口当前对屏幕捕获不可见/不可验证，不能用无限 shell 循环掩盖。
+另有一个独立环境事实：用户肉眼能正常看到微信；但 `CGWindowListCopyWindowInfo` 显示主窗 `Weixin`（WeChat PID 1194）的 `kCGWindowSharingState=0`（none），而其他辅助窗口为 `1`。因此 Computer Use 单窗截图为白、MiniSkydive ScreenCaptureKit 全屏帧也排除该窗。这是“人眼可见但被窗口标记为不可共享捕获”，不是微信未渲染或空白，不能用无限 shell 循环掩盖。
 
 ## 修复
 
@@ -42,7 +42,7 @@
 - `17:40:43` 起多个 `LOW_THINK_REFLECT` 计划 `run_bash osascript ...`、`screencapture`、`swift CoreGraphics`。
 - `17:40:43, 17:40:47, 17:41:20, 17:42:55` 等多次 shell 因解释性 prose 拼入命令出现语法错误。
 - `17:42:59`：最终返回 `invalid reflection JSON`，`should_continue=false`，状态 `paused`，无未完成说明。
-- Computer Use 当前 `cua.getApp("WeChat")`：AX 仅 `standard window Weixin` + 窗口 chrome；截图全白。
+- Computer Use 当前 `cua.getApp("WeChat")`：AX 仅 `standard window Weixin` + 窗口 chrome；截图全白；Quartz 同时报告主窗 `sharing=0`。用户肉眼可见，二者并不矛盾。
 
 ## 验证
 
@@ -63,5 +63,5 @@
 
 ## 残余环境阻塞
 
-- WeChat 当前窗口对系统 AX 只暴露容器、对屏幕捕获显示白屏/不可见，MiniSkydive 无法视觉确认搜索结果。代码修复会阻止无意义循环并如实告知未完成，但不能凭空恢复微信窗口渲染。
-- 若重试时仍提示未完成，应先通过微信官方菜单/托盘重新打开主窗口，或重启微信，再发完整指令。
+- 微信主窗对用户正常显示，但其 `kCGWindowSharingState=0` 让系统截图/录屏 API 排除内容；AX 也只暴露容器。MiniSkydive 无法视觉读取或确认其中结果。无需重启微信，也不能把责任说成用户窗口损坏。
+- 代码修复会阻止无意义循环并如实告知未完成；要获得可验证的视觉自动化，需目标应用提供可捕获内容、可访问控件或官方数据接口，不能靠绕过窗口的不可共享标记。
