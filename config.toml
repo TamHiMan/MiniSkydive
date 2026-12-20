@@ -9,8 +9,8 @@ port = 8790
 
 [llm]
 base_url = "http://127.0.0.1:8000/v1"
-model = "glm-5.3-flash"
-dialect = "qwen4"  # GLM 走通用 OpenAI-compatible 载荷，避免发送 DeepSeek 专用的 thinking_mode 字段
+model = "gpt-6.1-sol"
+dialect = "qwen4"  # GPT 走通用 OpenAI-compatible 载荷，避免发送 DeepSeek 专用的 thinking_mode 字段
 api_key_env = "SKYDIVE_API_TOKEN"
 timeout_s = 60.0
 action_max_tokens = 768
