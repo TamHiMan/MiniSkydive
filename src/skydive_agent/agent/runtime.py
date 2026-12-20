@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import io
+import json
 import math
 import re
 import time
@@ -155,6 +156,12 @@ def _route_policy_block(route: RouteDecision) -> str:
     """把语义路由结果转成快执行器提示块；输入不可变路由决策，输出固定文本且无副作用。"""
     allowed = ", ".join(sorted(route.allowed_verbs)) or "(none)"
     forbidden = ", ".join(sorted(route.forbidden_verbs)) or "(none)"
+    clarification_guard = ""
+    if route.task_domain == "ask_clarification":
+        clarification_guard = (
+            "If task_domain is ask_clarification, emit only one concise `say` question about the missing intent or target and `done`; do not act. "
+            "That internal clarification gate is not an OS permission error: never tell the user macOS/system permissions are missing unless the runtime permission status explicitly says false. "
+        )
     return (
         "\n[SEMANTIC ROUTE — runtime enforced]\n"
         f"task_domain: {route.task_domain}\n"
@@ -165,8 +172,9 @@ def _route_policy_block(route: RouteDecision) -> str:
         f"requires_canvas_verification: {str(route.requires_canvas_verification).lower()}\n"
         f"requires_save_verification: {str(route.requires_save_verification).lower()}\n"
         f"reason: {route.reason}\n"
-        "Follow this route. If task_domain is ask_clarification, emit only one concise `say` question and `done`; do not act. "
-        "If in_app_canvas_draw, use only the target app's real drawing tools; overlay commands are runtime-blocked."
+        "Follow this route. "
+        + clarification_guard
+        + "If in_app_canvas_draw, use only the target app's real drawing tools; overlay commands are runtime-blocked."
     )
 
 
@@ -174,9 +182,16 @@ def _route_policy_error(route: RouteDecision, cmd: ActionCommand) -> str | None:
     """校验命令是否符合语义路由白/黑名单；输入路由与待执行命令，输出固定错误或 None；无副作用。"""
     verb = cmd.verb.lower()
     if verb in route.forbidden_verbs or (route.allowed_verbs and verb not in route.allowed_verbs):
+        clarification_guard = (
+            "This is an internal semantic clarification restriction, not by itself an OS permission failure; "
+            "only report missing macOS permissions when the runtime capability status explicitly says false."
+            if route.task_domain == "ask_clarification"
+            else ""
+        )
         return (
             f"route_policy_blocked:{route.task_domain}: `{verb}` is not allowed for this route. "
-            "Do not retry it; choose a verb from the route's allowed_verbs or ask the user for clarification."
+            "Do not retry it; choose a verb from the route's allowed_verbs or ask the user for clarification. "
+            + clarification_guard
         )
     return None
 
@@ -206,7 +221,10 @@ def _route_verification_policy(route: RouteDecision, *, real_canvas_input_ok: bo
             "This is a protected/manual task. Synthetic input is forbidden; only observation, safe opening and a manual handoff message are valid."
         )
     if route.task_domain == "ask_clarification":
-        return "The semantic route requires clarification; no GUI mutation or drawing action is valid until the user answers."
+        return (
+            "The semantic route requires clarification; no GUI mutation or drawing action is valid until the user answers. "
+            "This is an internal semantic gate, not an OS permission failure; do not claim system permissions are missing."
+        )
     return ""
 
 
@@ -318,6 +336,7 @@ class SkyDiveRuntime:
         self._current_goal: str | None = None
         self._active_route: RouteDecision | None = None
         self._route_frontmost_app: str = ""
+        self._recent_dialogue: list[dict[str, str]] = []
         self._state: str = "idle"
         self._cancel_event = asyncio.Event()
         self._resume_event = asyncio.Event()
@@ -566,8 +585,26 @@ class SkyDiveRuntime:
             caps["accessibility"] = True
         return caps
 
-    async def _route_goal(self, goal: str, frame: ScreenFrame | None) -> RouteDecision | None:
-        """对新的完整用户目标执行一次语义路由；输入目标与截图，返回决策或 None；仅调用已配置模型并发出事件。"""
+    def _remember_dialogue_turn(self, role: str, text: str) -> None:
+        """保存最近六条用户/助手可见文本用于消解澄清短答；仅修改内存上下文，不落盘、不保存截图。"""
+        cleaned = " ".join(str(text or "").split())
+        if not cleaned:
+            return
+        if len(cleaned) > 320:
+            cleaned = cleaned[:319] + "…"
+        self._recent_dialogue.append({"role": role, "text": cleaned})
+        if len(self._recent_dialogue) > 6:
+            del self._recent_dialogue[:-6]
+
+    async def _route_goal(
+        self,
+        goal: str,
+        frame: ScreenFrame | None,
+        *,
+        prior_dialogue: list[dict[str, str]] | None = None,
+    ) -> RouteDecision | None:
+        """对新的完整用户目标执行一次语义路由；输入目标、最近可见对话与截图，
+        返回决策或 None；仅调用已配置模型并发出事件，不修改对话或磁盘。"""
         if not self.cfg.agent.semantic_routing:
             return None
         if not callable(getattr(self.llm, "complete_json", None)):
@@ -577,6 +614,11 @@ class SkyDiveRuntime:
             f"device_target={self._resolved_target()}",
             f"dry_run={str(bool(self.cfg.agent.dry_run)).lower()}",
         ]
+        if prior_dialogue:
+            context_parts.append(
+                "最近对话(JSON，仅供消解指代与澄清回答)="
+                + json.dumps(prior_dialogue[-6:], ensure_ascii=False, separators=(",", ":"))
+            )
         if self._active_watch_items:
             context_parts.append("active_watch_items=" + " | ".join(self._active_watch_items[-4:]))
         decision = await self.router.route(
@@ -1268,6 +1310,16 @@ class SkyDiveRuntime:
             self._user_request_count += 1
             await self._emit("task.started", goal=goal, source=source)
 
+        record_dialogue = (
+            bool(self.cfg.agent.semantic_routing)
+            and not proactive_watch
+            and not early_partial
+            and not instant_clear
+        )
+        prior_dialogue = list(self._recent_dialogue[-6:]) if record_dialogue else []
+        if record_dialogue:
+            self._remember_dialogue_turn("user", goal)
+
         # Capture/prepare initial screenshot for this turn
         if instant_clear:
             initial_frame = None
@@ -1314,7 +1366,11 @@ class SkyDiveRuntime:
 
         route_decision: RouteDecision | None = None
         if not proactive_watch and not early_partial and not instant_clear:
-            route_decision = await self._route_goal(goal, initial_frame)
+            route_decision = await self._route_goal(
+                goal,
+                initial_frame,
+                prior_dialogue=prior_dialogue,
+            )
 
         step = 0
         burst_steps = 0
@@ -1672,7 +1728,10 @@ class SkyDiveRuntime:
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
-                            await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
+                            say_text = str(cmd.args["text"]).strip()
+                            await self._emit("assistant.reply", step=step, source="fast", text=say_text)
+                            if self.cfg.agent.semantic_routing and not proactive_watch and not early_partial:
+                                self._remember_dialogue_turn("assistant", say_text)
 
                 worker = asyncio.create_task(executor_worker())
                 try:
@@ -2245,6 +2304,13 @@ class SkyDiveRuntime:
                         if say_cmd is not None and say_cmd.verb == "say" and say_cmd.args.get("text"):
                             say_text = str(say_cmd.args["text"])
                             await self._emit("assistant.reply", step=step, text=say_text)
+                            if (
+                                self.cfg.agent.semantic_routing
+                                and not proactive_watch
+                                and not early_partial
+                                and not instant_clear
+                            ):
+                                self._remember_dialogue_turn("assistant", say_text)
                             await self._emit("action.emit", step=step, raw=say_cmd.raw, verb=say_cmd.verb, args=say_cmd.args)
                             say_res = await self.executor.execute(say_cmd, post_frame or initial_frame)
                             await self._emit("action.result", step=step, **say_res.to_dict())
@@ -2323,7 +2389,15 @@ class SkyDiveRuntime:
                 self._pending_partial_text = None
                 asyncio.create_task(self.submit_partial_speech(queued, wait=False))
 
+    def clear_context(self) -> None:
+        """清空滚动主记忆、首帧标记与易失路由对话；仅修改当前运行实例，不删除持久历史文件或配置。"""
+        self.memory.clear()
+        self._initial_frame_recorded = False
+        self._recent_dialogue.clear()
+
     async def aclose(self) -> None:
+        """停止流式任务与后台预填充并清空易失路由对话；不删除持久历史、配置或用户文件。"""
+        self._recent_dialogue.clear()
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
             await asyncio.gather(self._prefill_task, return_exceptions=True)

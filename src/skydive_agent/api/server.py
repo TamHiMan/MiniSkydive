@@ -298,8 +298,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         except Exception:
             body = {}
         target = sessions.get(_extract_session_id(req, body))
-        target.memory.clear()
-        target._initial_frame_recorded = False
+        target.clear_context()
         return JSONResponse({"ok": True, "session_id": target.session_id, "context": target.memory.stats()})
 
     async def history_tail(req: Request) -> PlainTextResponse:
