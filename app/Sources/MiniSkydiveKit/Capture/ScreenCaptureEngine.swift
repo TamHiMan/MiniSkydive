@@ -168,7 +168,8 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     private var sequence: UInt32 = 0
     private var hasEmittedFirstFrame: Bool = false
     private var includeOwnWindows: Bool = false
-    private var maxEdge: Int = 1280
+    // 与常见 MacBook 逻辑屏长边对齐，避免模型坐标被二次缩放；更高分辨率屏仍在此上限内等比缩放。
+    private var maxEdge: Int = 1680
     private var jpegQuality: CGFloat = 0.58
     private var lastEmitTime: CFAbsoluteTime = 0
     private let minIntervalSeconds: CFAbsoluteTime = 0.22 // up to ~4.5 FPS during motion

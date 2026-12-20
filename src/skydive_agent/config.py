@@ -156,7 +156,7 @@ class ASRConfig:
 @dataclass
 class AgentConfig:
     max_steps_per_task: int = 36
-    fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
+    fast_burst_max_steps: int = 6  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows host) | "macos" | "windows" | "android" ("phone")
@@ -174,7 +174,7 @@ class AgentConfig:
     active_stream_min_interval_s: float = 0.12
     active_stream_min_change_ratio: float = 0.012
     think_frame_interval_ms: int = 180
-    watch_max_edge: int = 1470
+    watch_max_edge: int = 1680
     jpeg_quality: int = 65
     # Streaming partial-speech speculative early execution
     early_action_on_partial: bool = True

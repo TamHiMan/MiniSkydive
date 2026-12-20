@@ -594,10 +594,19 @@ class AndroidExecutor:
         return None
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        """执行单条 Android ADB 动作；输入命令与可选画面，返回真实结果，计算器专用动作明确失败。"""
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
         if verb in ("noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        if verb == "calculator_eval":
+            return ActionResult(
+                command=cmd,
+                ok=False,
+                error="calculator_eval adapter is available only on macOS",
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                simulated=False,
+            )
 
         try:
             if verb == "wait":
@@ -736,7 +745,13 @@ class AndroidExecutor:
                 await self._press_keys(adb, target, list(cmd.args.get("keys", [])))
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
-            return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            return ActionResult(
+                command=cmd,
+                ok=False,
+                error=f"unsupported Android action: {verb}",
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                simulated=False,
+            )
         except Exception as exc:
             return ActionResult(
                 command=cmd,

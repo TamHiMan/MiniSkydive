@@ -9,6 +9,7 @@ import shlex
 from ..types import ActionCommand
 
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
+_INTERNAL_ONLY_VERBS = frozenset({"calculator_eval"})
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]+DSML[｜|]+\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]+DSML[｜|]+[^>]*>")
@@ -221,6 +222,10 @@ def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
 
 
 def parse_action_line(raw_line: str) -> ActionCommand | None:
+    """解析模型/文本协议中的单条公开动作；输入原始行，返回 ActionCommand 或 None，不执行副作用。
+
+    JSON、文本 DSL 与 DSML 都不能构造 `_INTERNAL_ONLY_VERBS` 中的内部专用动作。
+    """
     line = _clean_line(raw_line)
     if not line or line.startswith("#") or line.startswith("```"):
         return None
@@ -229,6 +234,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             obj = json.loads(line)
             if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
                 verb = obj["verb"].strip().lower()
+                if verb in _INTERNAL_ONLY_VERBS:
+                    return None
                 return ActionCommand(verb=verb, args={k: v for k, v in obj.items() if k != "verb"}, raw=line)
         except json.JSONDecodeError:
             pass
@@ -333,7 +340,9 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                 raw=line,
             )
         if verb in ("press", "hotkey") and len(rest) >= 1:
-            keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
+            # `press "+"` 是单个符号键；不能按 chord 分隔符 + 拆成空列表。
+            raw_keys = [rest[0]] if verb == "press" and rest[0].strip() in {"+", "*"} else rest[0].split("+")
+            keys = [k.strip().lower() for k in raw_keys if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
         if verb == "wait" and len(rest) >= 1:
             return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)

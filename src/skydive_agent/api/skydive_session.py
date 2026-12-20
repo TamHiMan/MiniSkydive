@@ -327,6 +327,7 @@ class _SkydiveWireExecutor:
         return ex
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        """路由桌面 App 的 Wire 动作；输入命令与画面，返回执行结果，calculator_eval 本地走 macOS 适配器。"""
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
 
@@ -369,6 +370,24 @@ class _SkydiveWireExecutor:
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
             res = await self._local_executor().execute(cmd, frame)
             return res
+
+        if verb == "calculator_eval":
+            if self._session.mode == "dry-run":
+                return ActionResult(
+                    command=cmd,
+                    ok=True,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    simulated=True,
+                )
+            if self._session._resolved_target() != "macos":
+                return ActionResult(
+                    command=cmd,
+                    ok=False,
+                    error="calculator_eval adapter is available only on macOS",
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    simulated=False,
+                )
+            return await self._local_macos.execute(cmd, frame)
 
         if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
             is_android = self._session._resolved_target() == "android"

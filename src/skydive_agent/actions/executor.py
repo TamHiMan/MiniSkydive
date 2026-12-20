@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import io
 import math
+import re
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
@@ -14,6 +16,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from PIL import Image
 
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .calculator_adapter import calculate_with_calculator
 from .esc_monitor import SYNTHETIC_EVENT_TAG
 
 # Common Chinese/English macOS application aliases -> macOS .app bundle names
@@ -102,11 +105,81 @@ class ActionExecutor(Protocol):
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult: ...
 
 
+_NON_PERSONAL_WECHAT = "__NON_PERSONAL_WECHAT__"
+
+
+def _find_app_alias_matches(lowered: str) -> list[tuple[int, int, str]]:
+    """在规范化短语中查找互不重叠的 App 别名；输入小写文本，返回(起点,终点,真实App名)列表，无副作用。"""
+    matches: list[tuple[int, int, str]] = []
+    for alias, target in sorted(APP_ALIASES.items(), key=lambda item: len(item[0]), reverse=True):
+        key = alias.lower()
+        if len(key) < 2:
+            continue
+        spans: list[tuple[int, int, str]] = []
+        if key.isascii() and re.fullmatch(r"[a-z0-9 _.-]+", key):
+            # 点、下划线和连字符也属于文件名/标识符，避免把 Code.exe 误认成 Code。
+            for match in re.finditer(rf"(?<![a-z0-9_.-]){re.escape(key)}(?![a-z0-9_.-])", lowered):
+                if key == "wechat" and re.match(
+                    r"\s*[\(（]?\s*(?:work|business|web|pay|read|mini\s*program|official)",
+                    lowered[match.end() :],
+                ):
+                    spans.append((match.start(), match.end(), _NON_PERSONAL_WECHAT))
+                    continue
+                spans.append((match.start(), match.end(), target))
+        else:
+            start = 0
+            while True:
+                pos = lowered.find(key, start)
+                if pos < 0:
+                    break
+                # 微信读书/企业微信/微信工作等不是个人微信；不能把更长产品名截成微信。
+                before = re.sub(r"[\s（(【\[]+$", "", lowered[max(0, pos - 10) : pos])
+                after = re.sub(r"^[\s（(【\[]+", "", lowered[pos + len(key) : pos + len(key) + 10])
+                if key == "微信" and (
+                    re.search(r"(?:企业版?|网页版?|国际版|海外版|电脑版?|手机版?|mac|工作|公众号|小程序|视频号|支付|输入法)\s*$", before)
+                    or re.match(r"(?:读书|企业|工作|小程序|网页版?|公众号|视频号|支付|输入法|电脑版|手机版)", after)
+                ):
+                    spans.append((pos, pos + len(key), _NON_PERSONAL_WECHAT))
+                    start = pos + len(key)
+                    continue
+                spans.append((pos, pos + len(key), target))
+                start = pos + len(key)
+        for start, end, matched_target in spans:
+            if any(start < existing_end and end > existing_start for existing_start, existing_end, _ in matches):
+                continue
+            matches.append((start, end, matched_target))
+    return sorted(matches)
+
+
 def resolve_app_name(raw_name: str) -> str:
-    cleaned = raw_name.strip().strip('"').strip("'")
+    """把模型给出的应用名或描述短语解析为可启动 App 名；输入原始字符串，返回已知别名或清理后的原文，无副作用。
+
+    仅在短语中恰好命中一个未被否定的 App 别名时替换；多应用、否定句或文件名歧义时保留原文，
+    让后续启动失败显式暴露，而不是猜错目标。
+    """
+    cleaned = " ".join(raw_name.strip().strip('"').strip("'").split())
     if not cleaned:
         return cleaned
-    return APP_ALIASES.get(cleaned.lower(), APP_ALIASES.get(cleaned, cleaned))
+    if cleaned.lower().endswith(".app"):
+        return cleaned
+    exact = APP_ALIASES.get(cleaned.lower(), APP_ALIASES.get(cleaned))
+    if exact:
+        return exact
+    lowered = cleaned.lower().replace("’", "'").replace("‘", "'")
+    # 模型常把动词/系统描述一起塞进 open_app，如 “Open macOS Calculator app”；按最长别名识别真实目标。
+    matches = _find_app_alias_matches(lowered)
+    if len(matches) != 1:
+        return cleaned
+    start, _end, target = matches[0]
+    if target == _NON_PERSONAL_WECHAT:
+        return cleaned
+    prefix = lowered[:start]
+    clause = re.split(r"[，。,.!?；;：:\n]", prefix)[-1]
+    if re.search(r"(?:不|别(?!特)|勿|无需|没有|不是|禁止)", clause):
+        return cleaned
+    if re.search(r"\b(?:not|don't|do\s+not|never|without|no|cannot|can't|won't)\b", clause, re.IGNORECASE):
+        return cleaned
+    return target
 
 
 def _active_macos_display_id(explicit_display_id: int | None = None) -> int:
@@ -209,6 +282,7 @@ class DryRunExecutor:
         self.executed: list[ActionCommand] = []
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        """记录并模拟执行单条动作；输入命令与可选画面，返回 simulated=True 结果，不注入系统事件。"""
         t0 = time.perf_counter()
         self.executed.append(cmd)
         if cmd.verb == "wait":
@@ -237,6 +311,7 @@ class MacOSExecutor:
         self.coord_space = coord_space
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        """执行单条 macOS 动作；输入命令与可选画面，返回成功/失败结果及耗时，不抛出普通执行异常。"""
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
         if verb in ("noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"):
@@ -270,6 +345,31 @@ class MacOSExecutor:
                 raise RuntimeError(
                     "macOS Accessibility permission is not granted for this process. "
                     "Enable your Terminal/Python in System Settings -> Privacy & Security -> Accessibility."
+                )
+            if verb == "calculator_eval":
+                expression = str(cmd.args.get("text", "")).strip()
+                cancel_event = Event()
+                try:
+                    calculated = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            calculate_with_calculator,
+                            expression,
+                            cancel_event=cancel_event,
+                        ),
+                        timeout=25.0,
+                    )
+                except asyncio.TimeoutError as exc:
+                    cancel_event.set()
+                    raise RuntimeError("calculator adapter timed out before verification") from exc
+                except asyncio.CancelledError:
+                    cancel_event.set()
+                    raise
+                return ActionResult(
+                    command=cmd,
+                    ok=True,
+                    output=f"计算器结果：{calculated['expression']} = {calculated['result']}",
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    simulated=False,
                 )
 
             await asyncio.to_thread(self._exec_quartz_sync, verb, cmd.args, frame)
@@ -566,6 +666,7 @@ class MacOSExecutor:
             time.sleep(0.008)
 
     def _press_keys_sync(self, keys: list[str]) -> None:
+        """向 macOS 发送合成键盘事件；输入按键名列表，无返回，显式设置修饰 flags 并带合成事件标记。"""
         import Quartz
 
         flag_map = {
@@ -586,20 +687,27 @@ class MacOSExecutor:
         if not main_keys:
             return
         key = main_keys[-1]
+        symbol_aliases = {
+            "+": ("=", Quartz.kCGEventFlagMaskShift),
+            "*": ("8", Quartz.kCGEventFlagMaskShift),
+            "/": ("/", 0),
+        }
+        if key in symbol_aliases:
+            key, extra_flags = symbol_aliases[key]
+            flags |= extra_flags
         keycode = MAC_KEYCODES.get(key)
         if keycode is None:
             raise ValueError(f"unsupported macOS key name: {key!r}")
 
         down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
         Quartz.CGEventSetIntegerValueField(down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-        if flags:
-            Quartz.CGEventSetFlags(down, flags)
+        # 始终显式写入 flags（包括0），避免用户物理按住修饰键时污染合成事件。
+        Quartz.CGEventSetFlags(down, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
         time.sleep(0.02)
         up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
         Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-        if flags:
-            Quartz.CGEventSetFlags(up, flags)
+        Quartz.CGEventSetFlags(up, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
 
 

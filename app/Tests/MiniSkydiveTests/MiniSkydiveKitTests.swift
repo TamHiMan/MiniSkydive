@@ -160,6 +160,16 @@ struct MiniSkydiveKitTests {
         #expect(hudMetrics.ratio == 0.0)
     }
 
+    @Test("ScreenCaptureEngine keeps 1680x1050 logical frames one-to-one for pointer grounding")
+    func fullSizeLogicalFrameMapping() {
+        let dims = ScreenCaptureEngine.scaledDimensions(width: 1680, height: 1050, maxEdge: 1680)
+        #expect(dims.0 == 1680)
+        #expect(dims.1 == 1050)
+        let downscaled = ScreenCaptureEngine.scaledDimensions(width: 3360, height: 2100, maxEdge: 1680)
+        #expect(downscaled.0 == 1680)
+        #expect(downscaled.1 == 1050)
+    }
+
     @Test("InkDrawInstruction parses extended colors and projects Retina norm_points accurately")
     func inkParsingAndProjection() {
         let raw: [String: Any] = [

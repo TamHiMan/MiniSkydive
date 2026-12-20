@@ -54,17 +54,20 @@ class ActionResult:
     command: ActionCommand
     ok: bool = True
     error: str | None = None
+    output: str = ""
     elapsed_ms: float = 0.0
     simulated: bool = False
     finished_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
+        """序列化动作结果；输入无，返回含命令、状态、错误/输出和耗时的事件字典，无副作用。"""
         return {
             "raw": self.command.raw,
             "verb": self.command.verb,
             "args": self.command.args,
             "ok": self.ok,
             "error": self.error,
+            "output": self.output,
             "elapsed_ms": round(self.elapsed_ms, 2),
             "simulated": self.simulated,
             "ts": format_ts(self.finished_at),

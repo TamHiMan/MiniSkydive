@@ -89,10 +89,13 @@ class PostActionReflector:
     ) -> ReflectionReport:
         """执行动作后的视觉验收：输入目标、动作结果、最新截图与路由验证策略，
         返回严格反思决策；仅追加到共享记忆并调用已配置模型，不直接执行动作。"""
-        executed = "\n".join(
-            f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
-            for r in action_results
-        ) or "- (no commands executed)"
+        lines = []
+        for result in action_results:
+            outcome = "ok" if result.ok else "error: " + (result.error or "unknown")
+            if result.ok and str(result.output or "").strip():
+                outcome += f" | output: {str(result.output).strip()[:1200]}"
+            lines.append(f"- [{format_ts(result.finished_at)}] {result.command.raw} -> {outcome}")
+        executed = "\n".join(lines) or "- (no commands executed)"
 
         frame_note = (
             f"Post-action screenshot seq={post_action_frame.seq} ({post_action_frame.width}x{post_action_frame.height} px; "

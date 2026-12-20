@@ -7,17 +7,41 @@ ROOT="$(cd .. && pwd)"
 CONFIG="${SKYDIVE_CONFIG:-release}"
 SIGN_ID="${SKYDIVE_SIGN_ID:-}"
 SIGN_KEYCHAIN="${SKYDIVE_SIGN_KEYCHAIN:-}"
+
+# 通过伪终端把登录钥匙串中的口令喂给 unlock-keychain，避免 -p 把口令暴露在进程参数里。
+unlock_dev_keychain() {
+  [ -x /usr/bin/expect ] || return 1
+  MINISKYDIVE_DEV_KEYCHAIN="$1" /usr/bin/expect <<'EXPECT' >/dev/null 2>&1
+set timeout 8
+log_user 0
+set keychain $env(MINISKYDIVE_DEV_KEYCHAIN)
+set password [string trimright [exec /usr/bin/security find-generic-password -w -a "Skydive-Agent Dev" -s "ai.miniskydive.signing" "$env(HOME)/Library/Keychains/login.keychain-db"] "\r\n"]
+if {[string length $password] == 0} { exit 1 }
+spawn /usr/bin/security unlock-keychain $keychain
+expect {
+  -re "(?i)password.*:" { send -- "$password\r"; exp_continue }
+  timeout { set password ""; exit 1 }
+  eof {}
+}
+set result [wait]
+set password ""
+exit [lindex $result 3]
+EXPECT
+}
+
 if [ -z "$SIGN_ID" ]; then
   # 优先使用独立的本机开发钥匙串；固定证书让 macOS TCC 在重建后仍识别为同一应用。
   DEV_KEYCHAIN="$HOME/Library/Application Support/MiniSkydive/Signing/MiniSkydiveDev.keychain-db"
   if [ -f "$DEV_KEYCHAIN" ]; then
-    if security find-identity -v -p codesigning "$DEV_KEYCHAIN" 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
+    # 解锁口令只存在于登录钥匙串，由 /usr/bin/security 读取经伪终端传递；不落盘、不进 argv。
+    unlock_dev_keychain "$DEV_KEYCHAIN" || true
+    if /usr/bin/security find-identity -v -p codesigning "$DEV_KEYCHAIN" 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
       SIGN_ID="Skydive-Agent Dev"
       SIGN_KEYCHAIN="$DEV_KEYCHAIN"
     fi
   fi
   # 兼容用户已自行安装到默认钥匙串的同名开发证书。
-  if [ -z "$SIGN_ID" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
+  if [ -z "$SIGN_ID" ] && /usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
     SIGN_ID="Skydive-Agent Dev"
   fi
 fi
@@ -32,6 +56,12 @@ FINAL_APP="$OUT/MiniSkydive.app"
 
 mkdir -p "$BUILD_DIR" "$OUT"
 stage="$(mktemp -d "$OUT/.bundle.XXXXXXXX")"
+STAGE_ROOT=""
+cleanup_bundle_temp() {
+  [ -z "${stage:-}" ] || rm -rf "$stage"
+  [ -z "${STAGE_ROOT:-}" ] || rm -rf "$STAGE_ROOT"
+}
+trap cleanup_bundle_temp EXIT
 build_with_swiftpm() {
   echo "==> Building MiniSkydiveApp with SwiftPM ($CONFIG)"
   swift build -c "$CONFIG" --product MiniSkydiveApp &&
@@ -82,7 +112,6 @@ fi
 
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/miniskydive-bundle.XXXXXXXX")"
 APP="$STAGE_ROOT/MiniSkydive.app"
-trap 'rm -rf "$stage" "$STAGE_ROOT"' EXIT
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/MiniSkydiveApp" "$APP/Contents/MacOS/MiniSkydive"
 cp "Resources/MiniSkydive-Info.plist" "$APP/Contents/Info.plist"

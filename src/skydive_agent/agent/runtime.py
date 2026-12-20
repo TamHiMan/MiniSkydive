@@ -23,6 +23,7 @@ from ..actions.bash_tool import (
     regular_desktop_slow_bash_reason,
     run_safe_bash,
 )
+from ..actions.calculator_adapter import resolve_calculator_expression
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -1391,6 +1392,15 @@ class SkyDiveRuntime:
                 initial_frame,
                 prior_dialogue=prior_dialogue,
             )
+        forced_calculator_expr: str | None = None
+        if (
+            route_decision is not None
+            and route_decision.task_domain == "regular_desktop"
+            and not proactive_watch
+            and not early_partial
+            and self._resolved_target() == "macos"
+        ):
+            forced_calculator_expr = resolve_calculator_expression(goal, prior_dialogue)
 
         step = 0
         burst_steps = 0
@@ -1644,6 +1654,7 @@ class SkyDiveRuntime:
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
                 async def executor_worker() -> None:
+                    """从队列取出动作并交给执行器，回写 action.result；无返回，取消/早到保护时跳过副作用。"""
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1747,6 +1758,11 @@ class SkyDiveRuntime:
                                 canvas_drawing_state["gesture_completed"] = True
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
+                        if cmd.verb == "calculator_eval" and res.ok and str(res.output).strip():
+                            adapter_reply = str(res.output).strip()
+                            await self._emit("assistant.reply", step=step, source="calculator_adapter", text=adapter_reply)
+                            if self.cfg.agent.semantic_routing and not proactive_watch and not early_partial:
+                                self._remember_dialogue_turn("assistant", adapter_reply)
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
                             say_text = str(cmd.args["text"]).strip()
                             await self._emit("assistant.reply", step=step, source="fast", text=say_text)
@@ -1755,7 +1771,22 @@ class SkyDiveRuntime:
 
                 worker = asyncio.create_task(executor_worker())
                 try:
-                    if step == 1 and instant_clear:
+                    if step == 1 and forced_calculator_expr:
+                        quoted_expr = json.dumps(forced_calculator_expr, ensure_ascii=False)
+                        calc_cmd = ActionCommand(
+                            verb="calculator_eval",
+                            args={"text": forced_calculator_expr},
+                            raw=f"calculator_eval {quoted_expr}",
+                        )
+                        done_cmd = ActionCommand(
+                            verb="done",
+                            args={"text": "后台计算器适配器已验证结果"},
+                            raw='done "后台计算器适配器已验证结果"',
+                        )
+                        for cmd in (calc_cmd, done_cmd):
+                            raw_chunks.append(cmd.raw + "\n")
+                            cmd_queue.put_nowait(cmd)
+                    elif step == 1 and instant_clear:
                         raw_chunks.append(instant_clear.raw)
                         cmd_queue.put_nowait(instant_clear)
                     else:
@@ -1858,7 +1889,8 @@ class SkyDiveRuntime:
                     await self._emit("task.started", goal=f"[Proactive] {first_summary[:80]}", source="screen_watch")
 
                 had_gui_action = any(
-                    r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results
+                    r.command.verb not in ("say", "done", "noop", "escalate", "calculator_eval", *_OVERLAY_VERBS)
+                    for r in step_results
                 )
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
@@ -1970,6 +2002,16 @@ class SkyDiveRuntime:
                     and not had_error
                     and not fast_escalated
                     and (fast_emitted_done or (not had_gui_action and had_overlay))
+                ):
+                    needs_reflect = False
+                # 结构化适配器已直接读取目标 App 当前值并比对期望，属于确定性验收，无需再花数秒让慢模型自证。
+                if (
+                    fast_emitted_done
+                    and not had_error
+                    and any(
+                        r.command.verb == "calculator_eval" and r.ok and str(r.output).strip()
+                        for r in step_results
+                    )
                 ):
                     needs_reflect = False
 
