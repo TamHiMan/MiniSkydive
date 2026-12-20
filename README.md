@@ -154,6 +154,8 @@ cp .env.example .env.local
 
 Click the paintbrush on the floating bar (or press `⌥D`) to draw on screen with a Metal pen or marker, change colors, clear ink, or optionally route replies to the bottom caption bar. Explicit `caption` overlays always display in the bottom bar (Liquid Glass on macOS 26, blurred backdrop on macOS 14–15), while standard voice/reply cards keep the default floating bar UX.
 
+The floating bar now opens near the bottom-right corner of the active screen. Drag it from the handle on the left; it snaps when released near a screen edge. Use the downward chevron on the right to collapse it into a 148pt capsule that keeps drag, voice toggle, and one-click expand controls. Position and collapsed state survive restarts, and expanding or collapsing keeps the bar anchored to the same horizontal edge.
+
 Try “Circle this button on screen” for a temporary overlay, or “Draw a circle in Freeform” to draw inside the app. Say “clear ink” to remove the overlay.
 
 <br />

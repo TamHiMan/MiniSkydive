@@ -31,7 +31,12 @@ CACHE_DIR="${SKYDIVE_BUILD_CACHE:-$HOME/.cache/miniskydive-build}"
 CACHED_PBS="$CACHE_DIR/$PBS_TARBALL"
 
 echo "==> Step 1/5: Building Release app bundle"
-"$SCRIPT_DIR/bundle.sh"
+if [ -n "$SIGN_ID" ]; then
+  SKYDIVE_SIGN_ID="$SIGN_ID" "$SCRIPT_DIR/bundle.sh"
+else
+  # 分发包会统一重签为可移植的 ad-hoc；无开发证书的干净构建机也允许走此显式路径。
+  SKYDIVE_ALLOW_ADHOC=1 "$SCRIPT_DIR/bundle.sh"
+fi
 
 mkdir -p "$OUT_DIR" "$CACHE_DIR"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/miniskydive-dmg.XXXXXXXX")"
@@ -42,7 +47,21 @@ mkdir -p "$DMG_ROOT"
 
 echo "==> Step 2/5: Staging $APP_NAME with self-contained relocatable Python 3.12 runtime"
 DEST_APP="$DMG_ROOT/$APP_NAME"
-cp -R "$APP_DIR/build/MiniSkydive.app" "$DEST_APP"
+# bundle.sh 的 app/build 入口在 iCloud 中可能是指向正式产物的符号链接。
+# 使用 ditto 读取真实目录并复制内容，避免 cp -R 把绝对符号链接带进 DMG 或写回正式产物。
+BUILT_APP="$HOME/Library/Application Support/MiniSkydive/Build/MiniSkydive.app"
+if [ ! -d "$BUILT_APP" ] || [ -L "$BUILT_APP" ]; then
+  BUILT_APP="$APP_DIR/build/MiniSkydive.app"
+fi
+if [ -L "$BUILT_APP" ] || [ ! -d "$BUILT_APP" ]; then
+  echo "[ERR] 未找到可复制的真实 MiniSkydive.app 构建产物：$BUILT_APP" >&2
+  exit 1
+fi
+/usr/bin/ditto "$BUILT_APP" "$DEST_APP"
+if [ -L "$DEST_APP" ]; then
+  echo "[ERR] DMG 暂存目录不能是指向正式产物的符号链接：$DEST_APP" >&2
+  exit 1
+fi
 
 BACKEND_DIR="$DEST_APP/Contents/Resources/backend"
 mkdir -p "$BACKEND_DIR" "$BACKEND_DIR/models"

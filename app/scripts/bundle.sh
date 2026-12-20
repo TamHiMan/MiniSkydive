@@ -1,22 +1,37 @@
 #!/bin/bash
-# Build MiniSkydive.app into app/build/ and register the local Python brain path.
+# Build a stable-signed MiniSkydive.app outside iCloud, link it into app/build/, and register the local Python brain path.
 set -eu
 cd "$(dirname "$0")/.."
 ROOT="$(cd .. && pwd)"
 
 CONFIG="${SKYDIVE_CONFIG:-release}"
 SIGN_ID="${SKYDIVE_SIGN_ID:-}"
+SIGN_KEYCHAIN="${SKYDIVE_SIGN_KEYCHAIN:-}"
 if [ -z "$SIGN_ID" ]; then
-  # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds
-  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
+  # 优先使用独立的本机开发钥匙串；固定证书让 macOS TCC 在重建后仍识别为同一应用。
+  DEV_KEYCHAIN="$HOME/Library/Application Support/MiniSkydive/Signing/MiniSkydiveDev.keychain-db"
+  if [ -f "$DEV_KEYCHAIN" ]; then
+    if security find-identity -v -p codesigning "$DEV_KEYCHAIN" 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
+      SIGN_ID="Skydive-Agent Dev"
+      SIGN_KEYCHAIN="$DEV_KEYCHAIN"
+    fi
+  fi
+  # 兼容用户已自行安装到默认钥匙串的同名开发证书。
+  if [ -z "$SIGN_ID" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
     SIGN_ID="Skydive-Agent Dev"
   fi
 fi
-OUT="build"
+if [ -z "$SIGN_ID" ] && [ "${SKYDIVE_ALLOW_ADHOC:-0}" != "1" ]; then
+  echo "ERROR: 未找到固定签名身份。请安装本机开发证书，或显式设置 SKYDIVE_SIGN_ID；" >&2
+  echo "       仅临时测试可设置 SKYDIVE_ALLOW_ADHOC=1 以允许 ad-hoc 签名（不会继承 TCC 授权）。" >&2
+  exit 2
+fi
+BUILD_DIR="$HOME/Library/Application Support/MiniSkydive/Build"
+OUT="$ROOT/app/build"
 FINAL_APP="$OUT/MiniSkydive.app"
 
-mkdir -p "$OUT"
-stage="$(mktemp -d "$PWD/$OUT/.bundle.XXXXXXXX")"
+mkdir -p "$BUILD_DIR" "$OUT"
+stage="$(mktemp -d "$OUT/.bundle.XXXXXXXX")"
 build_with_swiftpm() {
   echo "==> Building MiniSkydiveApp with SwiftPM ($CONFIG)"
   swift build -c "$CONFIG" --product MiniSkydiveApp &&
@@ -86,16 +101,34 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 xattr -cr "$APP"
 
 if [ -n "$SIGN_ID" ]; then
-  codesign --force --options runtime --timestamp --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+  # 本地自签名证书无法使用 Apple 时间戳服务；固定证书本身已足够让 TCC 在重建后识别为同一应用。
+  if [ "$SIGN_ID" = "Skydive-Agent Dev" ]; then
+    if [ -n "$SIGN_KEYCHAIN" ]; then
+      codesign --keychain "$SIGN_KEYCHAIN" --force --options runtime --timestamp=none --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+    else
+      codesign --force --options runtime --timestamp=none --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+    fi
+  else
+    if [ -n "$SIGN_KEYCHAIN" ]; then
+      codesign --keychain "$SIGN_KEYCHAIN" --force --options runtime --timestamp --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+    else
+      codesign --force --options runtime --timestamp --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+    fi
+  fi
 else
   codesign --force --options runtime --entitlements "Resources/MiniSkydive.entitlements" --sign - "$APP"
 fi
 codesign --verify --strict "$APP"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-# Move the signed bundle into the project build directory on the same volume.
-rm -rf "$FINAL_APP" "$OUT/Skydive-Agent.app"
-mv "$APP" "$FINAL_APP"
+# 正式产物放在非 iCloud 目录，避免 FileProvider 回填 FinderInfo 破坏严格签名校验。
+rm -rf "$BUILD_DIR/MiniSkydive.app" "$OUT/Skydive-Agent.app"
+mv "$APP" "$BUILD_DIR/MiniSkydive.app"
+xattr -cr "$BUILD_DIR/MiniSkydive.app"
+codesign --verify --strict "$BUILD_DIR/MiniSkydive.app"
+# app/build 仅保留指向正式产物的链接，兼容既有安装与打包脚本。
+rm -rf "$FINAL_APP"
+ln -s "$BUILD_DIR/MiniSkydive.app" "$FINAL_APP"
 codesign --verify --strict "$FINAL_APP"
 
 # Register the project root & venv Python so MiniSkydive.app always finds its brain
@@ -108,5 +141,6 @@ cat > "$SUPPORT_DIR/brain.json" <<JSON
 }
 JSON
 
-echo "==> done: $ROOT/app/$FINAL_APP"
+echo "==> done: $BUILD_DIR/MiniSkydive.app"
+echo "    linked: $OUT/MiniSkydive.app"
 echo "    registered brain: $ROOT/.venv/bin/python"

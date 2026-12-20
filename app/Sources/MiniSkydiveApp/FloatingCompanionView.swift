@@ -21,6 +21,83 @@ enum MSDesign {
     static let purple = adaptive(0x7C3AED, 0xA855F7)
 }
 
+enum FloatingBarMetrics {
+    static let expandedBarWidth: CGFloat = 560
+    static let expandedFrameWidth: CGFloat = 596
+    static let collapsedBarWidth: CGFloat = 148
+    static let collapsedFrameWidth: CGFloat = 184
+    static let barHeight: CGFloat = 52
+    static let margin: CGFloat = 16
+}
+
+extension Notification.Name {
+    static let miniskydiveFloatingBarDragEnded = Notification.Name("miniskydive.floatingBar.dragEnded")
+}
+
+/// AppKit 拖动桥：只处理把手上的左键拖动，不接管输入框、按钮或其他界面事件。
+private struct WindowDragHandle: NSViewRepresentable {
+    /// 创建只负责拖动的 AppKit 视图；无输入，返回独立的拖动把手视图。
+    func makeNSView(context: Context) -> DragHandleView {
+        DragHandleView()
+    }
+
+    /// SwiftUI 状态刷新时保持现有 AppKit 视图不变；无输入输出或副作用。
+    func updateNSView(_ nsView: DragHandleView, context: Context) {}
+}
+
+private final class DragHandleView: NSView {
+    // 拖动基准与累计状态只存在于当前鼠标手势内，松手后立即清空。
+    private var dragStartWindowOrigin: NSPoint?
+    private var dragStartScreenLocation: NSPoint?
+
+    // 把手不参与键盘焦点，避免抢走输入框的焦点。
+    override var acceptsFirstResponder: Bool { false }
+
+    /// 允许非激活悬浮窗在第一次点击时立即开始拖动；无输入输出。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    /// 在把手上显示张手光标；只修改当前视图的鼠标光标区域。
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    /// 记录左键按下时的屏幕鼠标位置与窗口原点，为后续逐帧拖动建立稳定基准；无外部副作用。
+    override func mouseDown(with event: NSEvent) {
+        dragStartWindowOrigin = window?.frame.origin
+        dragStartScreenLocation = window?.convertPoint(toScreen: event.locationInWindow)
+    }
+
+    /// 用事件自带的鼠标坐标计算全局位移并逐帧移动窗口，避免嵌套事件跟踪丢失拖动；只修改窗口位置。
+    override func mouseDragged(with event: NSEvent) {
+        guard let windowStart = dragStartWindowOrigin,
+              let mouseStart = dragStartScreenLocation,
+              let window else { return }
+        let current = window.convertPoint(toScreen: event.locationInWindow)
+        window.setFrameOrigin(
+            NSPoint(
+                x: windowStart.x + current.x - mouseStart.x,
+                y: windowStart.y + current.y - mouseStart.y
+            )
+        )
+        NSCursor.closedHand.set()
+    }
+
+    /// 结束拖动、恢复张手光标并发布拖动结束通知，供应用层执行边缘吸附与位置持久化。
+    override func mouseUp(with event: NSEvent) {
+        dragStartWindowOrigin = nil
+        dragStartScreenLocation = nil
+        NSCursor.openHand.set()
+        if let window {
+            NotificationCenter.default.post(
+                name: .miniskydiveFloatingBarDragEnded,
+                object: window
+            )
+        }
+    }
+}
+
 struct IndigoSwitchStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack {
@@ -81,16 +158,44 @@ struct FloatingCompanionView: View {
     @ObservedObject var vm: MiniSkydiveViewModel
     var openSettings: () -> Void
     var openHistory: () -> Void
-    var onHeightChange: (CGFloat) -> Void
+    var onSizeChange: (CGSize) -> Void
 
     @FocusState private var inputFocused: Bool
     @State private var drawer: DrawerKind = .none
+    @AppStorage("ms.floating.collapsed") private var isCollapsed = false
 
     enum DrawerKind { case none, ink, api, activity }
 
-    private let barWidth: CGFloat = 560
+    private let barWidth = FloatingBarMetrics.expandedBarWidth
 
+    /// 根据收起状态在完整悬浮栏与小胶囊之间切换，并上报实际布局尺寸供窗口同步。
     var body: some View {
+        Group {
+            if isCollapsed {
+                compactFloatingBar
+            } else {
+                expandedContent
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, isCollapsed ? 10 : 14)
+        .padding(.bottom, isCollapsed ? 10 : 16)
+        .frame(width: isCollapsed ? FloatingBarMetrics.collapsedFrameWidth : FloatingBarMetrics.expandedFrameWidth)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { onSizeChange(geo.size) }
+                    .onChange(of: geo.size) { _, size in onSizeChange(size) }
+            }
+        )
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isCollapsed)
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: drawer)
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: vm.bubble?.id)
+    }
+
+    /// 完整悬浮栏：按状态组合权限提示、回复卡、抽屉与主输入栏；不改变后端数据。
+    private var expandedContent: some View {
         VStack(alignment: .center, spacing: 10) {
             if let note = vm.connectionNote, vm.connection != .connected {
                 connectionStrip(note)
@@ -121,20 +226,6 @@ struct FloatingCompanionView: View {
 
             mainFloatingBar
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 14)
-        .padding(.bottom, 16)
-        .frame(width: barWidth + 36)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear { onHeightChange(geo.size.height) }
-                    .onChange(of: geo.size.height) { _, h in onHeightChange(h) }
-            }
-        )
-        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: drawer)
-        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: vm.bubble?.id)
     }
 
     // MARK: - Phase Badge Info
@@ -194,6 +285,108 @@ struct FloatingCompanionView: View {
         return trimmed
     }
 
+    /// 生成带 AppKit 拖动桥的 28×40pt 把手，遮住图标的命中测试但保留拖动事件。
+    private var dragHandle: some View {
+        ZStack {
+            WindowDragHandle()
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .allowsHitTesting(false)
+        }
+        .frame(width: 28, height: 40)
+        .contentShape(Rectangle())
+        .help("按住拖动悬浮栏")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("拖动悬浮栏")
+    }
+
+    /// 生成 148×52pt 收起胶囊，仅保留拖动、语音开关和展开入口以减少遮挡。
+    private var compactFloatingBar: some View {
+        let info = phaseDisplay
+        return HStack(spacing: 4) {
+            dragHandle
+
+            Button {
+                if vm.liveEnabled {
+                    vm.stopCurrentTask()
+                    vm.setLive(false)
+                } else {
+                    vm.setLive(true)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    ZStack {
+                        Circle()
+                            .fill(vm.liveEnabled ? info.color.opacity(0.18) : Color.primary.opacity(0.08))
+                            .frame(width: 24, height: 24)
+                        if vm.liveEnabled {
+                            BarWaveform(speaking: vm.isSpeaking, level: Double(vm.micLevel), color: info.color)
+                        } else {
+                            Image(systemName: "mic.slash.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(info.label)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(vm.liveEnabled ? info.color : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                .frame(minWidth: 68, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .help(vm.liveEnabled ? "点击暂停语音与视觉监听（⌃Space）" : "点击开启语音与视觉监听（⌃Space）")
+
+            Button {
+                expandBar()
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(MSDesign.indigo)
+                    .frame(width: 26, height: 28)
+                    .background(Circle().fill(MSDesign.indigo.opacity(0.10)))
+            }
+            .buttonStyle(.plain)
+            .help("展开悬浮栏")
+            .accessibilityLabel("展开悬浮栏")
+        }
+        .padding(.horizontal, 7)
+        .frame(width: FloatingBarMetrics.collapsedBarWidth, height: FloatingBarMetrics.barHeight)
+        .background(
+            Capsule()
+                .fill(.regularMaterial)
+                .shadow(color: Color.black.opacity(0.22), radius: 10, y: 4)
+        )
+        .overlay(
+            Capsule()
+                .stroke(
+                    LinearGradient(
+                        colors: [
+                            (vm.isSpeaking ? MSDesign.sky : MSDesign.indigo).opacity(0.76),
+                            (vm.isSpeaking ? MSDesign.indigo : MSDesign.sky).opacity(0.62),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.5
+                )
+        )
+    }
+
+    /// 收起为小胶囊：关闭抽屉并释放输入焦点，然后持久化收起状态；不改变窗口位置或语音后端。
+    private func collapseBar() {
+        drawer = .none
+        inputFocused = false
+        isCollapsed = true
+    }
+
+    /// 从小胶囊恢复完整悬浮栏；只修改并持久化界面状态，不改变窗口位置或语音监听状态。
+    private func expandBar() {
+        isCollapsed = false
+    }
+
     // MARK: - Main Slim 52pt Floating Bar
 
     private var mainFloatingBar: some View {
@@ -201,6 +394,8 @@ struct FloatingCompanionView: View {
         let hasText = !vm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return HStack(spacing: 10) {
+            dragHandle
+
             // Left: Live Voice & Vision toggle pill with animated sine waveform
             Button {
                 if vm.liveEnabled {
@@ -302,6 +497,7 @@ struct FloatingCompanionView: View {
                 barIconButton("list.bullet.rectangle", active: drawer == .activity, help: "当前与最近任务") {
                     drawer = (drawer == .activity) ? .none : .activity
                 }
+                barIconButton("chevron.down", active: false, help: "收起为小胶囊", action: collapseBar)
                 barIconButton("gearshape", active: false, help: "设置", action: openSettings)
             }
         }
@@ -328,6 +524,7 @@ struct FloatingCompanionView: View {
         )
     }
 
+    /// 生成工具栏图标按钮，统一 28×28pt 命中区、激活配色、中文提示与无障碍标签；无业务副作用。
     private func barIconButton(_ icon: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
@@ -338,6 +535,7 @@ struct FloatingCompanionView: View {
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(help)
     }
 
     // MARK: - Connection Alert
@@ -372,7 +570,7 @@ struct FloatingCompanionView: View {
             if micNotDetermined && !needScreen {
                 return "实时语音控制需要麦克风权限。"
             } else if needScreen {
-                return "需要屏幕录制权限——请在“系统设置”中启用 MiniSkydive（更新后需点“−”移除再重新添加），然后重新启动。"
+                return "需要屏幕录制权限——请在“系统设置”启用 MiniSkydive；如有旧条目请移除后重加，以后更新无需重授。"
             } else if onlySilent {
                 return "当前麦克风没有检测到声音——请检查声音输入，或点击“重试”。"
             } else if onlyAccessibility {
