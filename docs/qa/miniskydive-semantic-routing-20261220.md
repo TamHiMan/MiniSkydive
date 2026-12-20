@@ -13,7 +13,7 @@
    - 路由输入：用户目标、前台 App、截图、会话摘要、可用能力、脱敏 App 操作记忆。
    - 规范域：`overlay_annotation`、`in_app_canvas_draw`、`protected_manual`、`regular_desktop`、`ask_clarification`。
    - `RouteDecision` 携带 `allowed_verbs`、`forbidden_verbs`、`requires_canvas_verification`、`requires_save_verification`、置信度与理由。
-   - 低置信度、坏 JSON、模型异常和能力缺失均 fail-closed；个人微信在进入模型前由确定性安全规则截获。
+   - 低置信度、坏 JSON、模型异常和能力缺失均 fail-closed；微信与其他普通桌面 App 一样由模型语义决定任务域。
 2. **`llm/client.py`**
    - 新增 `complete_json()` 非流式控制面调用，使用同一模型/凭据、图片去重与回退链路，不写入共享 KV 对话记忆。
 3. **`agent/runtime.py`**
@@ -24,8 +24,9 @@
 4. **`context/app_memory.py`**
    - `runs/app_operation_memory.json` 原子写、权限 `0600`、线程锁 + 跨进程文件锁、损坏恢复。
    - 最多 30 个 App、每 App 20 条路由聚合、8 条最近模式；只保存 App 名、规范域、动作动词、布尔统计与时间，不保存模型自由文本 reason/evidence。
-5. **安全规则**
-   - 个人微信精确匹配 `WeChat / 微信 / Weixin / com.tencent.xinWeChat`；仅允许打开、看屏、回复与结束，禁止合成输入。
+5. **工具边界**
+   - `protected_manual` 仅作为模型明确选择人工交接时的通用域保留，不再与个人微信绑定。
+   - 个人微信不再有应用级硬保护；用户要求时可按 `regular_desktop` 路由并执行普通桌面输入。
    - `in_app_canvas_draw` 不允许静默退化到透明浮层；能力不足时撤销绘制命令并要求澄清。
    - `stroke/circle/ellipse` 的真实 drive 模式不再先显示 UI `ink.draw` 回显；仅 dry-run 模拟保留视觉回显。
 
@@ -43,12 +44,12 @@ app_memory_enabled = true
 
 ## 验证
 
-- 语义路由器：18 项通过（中文画小猫、英文 pen tool、overlay、微信精确保护、低置信度、无效 JSON、异常/超时、token budget、多模态截图、能力缺失）。
+- 语义路由器：模型语义路由、微信普通桌面放行、低置信度、无效 JSON、异常/超时、token budget、多模态截图与能力缺失测试通过。
 - App 操作记忆：15 项通过（原子写、权限、聚合、上限、去重、隐私零自由文本、4 进程并发不丢计数、Windows 锁偏移、旧文件隐私清理、损坏恢复、快照隔离）。
 - 运行时整合：10 项通过（语义路由驱动真实绘图/浮层拦截、低置信度 fail-closed、缺少辅助功能时禁止画笔、done/反思完成双重门禁、单个 mouse_down 不能冒充完整手势、确认门禁、slow bash 路由门禁、确认态 slow bash 阻断、语义模式 early partial 延后、模拟动作不写入真实记忆）。
 - `complete_json()` 控制面调用：通过非流式 strict JSON 与统计断言。
-- 相关专项合计：55 项通过。
-- 全量回归命令：`PYTHONPATH=$PWD/src .venv/bin/pytest -q -k 'not test_compiled_windows_exe_pe64_headers_and_zero_secrets'`，结果 **165 passed, 1 deselected**（仅排除仓库未附 Windows 打包产物的用例）。
+- 相关专项合计：53 项通过。
+- 全量回归命令：`PYTHONPATH=$PWD/src .venv/bin/pytest -q -k 'not test_compiled_windows_exe_pe64_headers_and_zero_secrets'`，结果 **163 passed, 1 deselected**（仅排除仓库未附 Windows 打包产物的用例）。
 - Python `compileall` 与 `git diff --check` 通过。
 
 ## 已知边界

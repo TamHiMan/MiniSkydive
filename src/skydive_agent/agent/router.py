@@ -12,10 +12,6 @@ from typing import Any
 
 from ..types import ScreenFrame
 
-PROTECTED_PERSONAL_WECHAT_APPS = frozenset(
-    {"wechat", "微信", "weixin", "com.tencent.xinwechat"}
-)
-
 SAFE_CONTROL_VERBS = frozenset(
     {"open_app", "open_url", "say", "wait", "done", "noop"}
 )
@@ -71,7 +67,7 @@ INTENT_ROUTER_SYSTEM_PROMPT = """你是 MiniSkydive 的语义 IntentRouter，只
 领域定义：
 1. overlay_annotation：在桌面或现有 App 之上显示临时透明叠加层，用来圈画、指示、箭头、高亮、标签、说明或字幕。它不修改目标 App 的文档/画布，也不调用目标 App 的画笔或保存功能。即使前台是绘图 App，若用户只是要屏幕上的临时标注，也属于该域。
 2. in_app_canvas_draw：用户要在绘图/白板/笔记等 App 的真实画布或文档内，用该 App 自己的画笔、钢笔、形状或指针工具实际绘制、编辑内容，且结果留在应用文档中或需要保存/导出。不要因为目标 App 是绘图软件就机械选择该域；必须判断用户想要的是真实画布产物，还是屏幕浮层标注。
-3. protected_manual：受保护或必须由用户手工完成的交互。个人微信是硬保护对象，但该规则由路由层先行处理；你只需在相关语义明确要求人工交接时使用此域。
+3. protected_manual：只有用户明确要求人工交接、确认必须由人操作，或任务本身不适合自动执行时使用此域。
 4. regular_desktop：普通桌面 GUI 任务，例如打开 App、点击、输入、快捷键、滚动、浏览、文件/窗口/媒体操作；既不创建透明标注，也不要求在应用画布内真实作画。
 5. ask_clarification：请求空泛、上下文矛盾，或在“临时叠加标注”与“应用内真实绘制/保存”等高风险歧义之间无法可靠判断。此时不要猜测。
 
@@ -604,12 +600,6 @@ def _unwrap_route_object(obj: Mapping[str, Any]) -> Mapping[str, Any]:
     return obj
 
 
-def _is_protected_personal_wechat(app_name: str) -> bool:
-    """精确判断个人微信；输入 App 名，仅在去首尾空白、折叠空格并忽略大小写后完全相等时返回 True。"""
-    normalized = re.sub(r"\s+", " ", str(app_name or "").strip()).casefold()
-    return normalized in PROTECTED_PERSONAL_WECHAT_APPS
-
-
 async def _call_configured_llm(
     llm: Any,
     messages: list[dict[str, Any]],
@@ -807,27 +797,10 @@ class IntentRouter:
     ) -> RouteDecision:
         """把自然语言目标路由为单一任务域；输入目标与可选上下文/截图/能力，返回 RouteDecision。
 
-        仅调用构造时注入的已配置模型；个人微信硬规则不调用模型。任何空目标、低置信度、
-        无效 JSON 或模型异常都会 fail-closed 为 ask_clarification，不执行高风险动作。
+        仅调用构造时注入的已配置模型；任何空目标、低置信度、无效 JSON、模型异常或超时
+        都会 fail-closed 为 ask_clarification，不执行高风险动作。
         """
         app = str(frontmost_app or "").strip()
-        if _is_protected_personal_wechat(app):
-            return RouteDecision(
-                task_domain="protected_manual",
-                target_app=app,
-                confidence=1.0,
-                needs_confirmation=True,
-                allowed_verbs=PROTECTED_SAFE_VERBS,
-                forbidden_verbs=GLOBAL_COMMAND_VERBS - PROTECTED_SAFE_VERBS,
-                requires_canvas_verification=False,
-                requires_save_verification=False,
-                reason=(
-                    "个人微信是硬保护 App：禁止自动注入鼠标、键盘、滚动或绘制输入；"
-                    "仅允许安全打开、看屏、回复与结束，具体交互必须由用户手动完成。"
-                ),
-                source="safety",
-            )
-
         goal_text = str(goal or "").strip()
         if not goal_text:
             return _fallback_decision(
@@ -969,7 +942,6 @@ __all__ = [
     "IntentRouter",
     "OVERLAY_ALLOWED_VERBS",
     "OVERLAY_ANNOTATION_VERBS",
-    "PROTECTED_PERSONAL_WECHAT_APPS",
     "PROTECTED_SAFE_VERBS",
     "REGULAR_DESKTOP_VERBS",
     "RouteDecision",

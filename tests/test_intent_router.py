@@ -231,10 +231,16 @@ def test_regular_desktop_allows_gui_commands_and_forbids_overlay_semantics():
     assert OVERLAY_ANNOTATION_VERBS <= decision.forbidden_verbs
 
 
-def test_personal_wechat_hard_rule_short_circuits_model_and_blocks_synthetic_input():
-    """验证个人微信四种精确名称始终返回 safety/protected_manual，不调用模型且只允许安全命令。"""
+def test_wechat_is_routed_by_model_as_regular_desktop_when_requested():
+    """验证个人微信不再硬编码为 protected_manual；模型可把微信桌面操作路由到普通桌面域并允许合成输入。"""
     for app_name in ("WeChat", "微信", "Weixin", "com.tencent.xinWeChat", "  wechat  "):
-        llm = _NeverCallLLM()
+        llm = _CompleteJSONLLM(
+            _payload(
+                "regular_desktop",
+                target_app=app_name.strip(),
+                needs_confirmation=False,
+            )
+        )
         decision = asyncio.run(
             IntentRouter(llm).route(
                 "在微信里帮我点击发送并输入消息",
@@ -243,29 +249,12 @@ def test_personal_wechat_hard_rule_short_circuits_model_and_blocks_synthetic_inp
             )
         )
 
-        assert llm.calls == 0
-        assert decision.task_domain == "protected_manual"
-        assert decision.source == "safety"
-        assert decision.target_app == app_name.strip()
-        assert decision.confidence == pytest.approx(1.0)
-        assert decision.needs_confirmation is True
-        assert decision.allowed_verbs == PROTECTED_SAFE_VERBS
-        assert SYNTHETIC_INPUT_VERBS <= decision.forbidden_verbs
-        assert OVERLAY_ANNOTATION_VERBS <= decision.forbidden_verbs
-
-
-def test_wechat_work_and_wechat_reading_do_not_trigger_personal_wechat_hard_rule():
-    """验证企业微信、WeChat Work、Weixin Work 与微信读书均不会误触个人微信硬规则。"""
-    for app_name in ("WeChat Work", "Weixin Work", "企业微信", "微信读书"):
-        llm = _CompleteJSONLLM(_payload("regular_desktop", needs_confirmation=False))
-        decision = asyncio.run(
-            IntentRouter(llm).route("点击页面上的按钮", frontmost_app=app_name)
-        )
-
         assert len(llm.complete_calls) == 1
         assert decision.task_domain == "regular_desktop"
         assert decision.source == "llm"
-        assert decision.task_domain != "protected_manual"
+        assert decision.target_app == app_name.strip()
+        assert SYNTHETIC_INPUT_VERBS <= decision.allowed_verbs
+        assert decision.allowed_verbs.isdisjoint(OVERLAY_ANNOTATION_VERBS)
 
 
 def test_low_confidence_fails_closed_to_ask_clarification():

@@ -52,11 +52,6 @@ from .router import (
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _DRAWING_OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption"})
-_PROTECTED_INPUT_APP_NAMES = frozenset({"wechat", "weixin", "微信", "com.tencent.xinwechat"})
-_PROTECTED_INPUT_VERBS = frozenset({
-    "move", "click", "double_click", "right_click", "drag", "scroll",
-    "type", "press", "hotkey", "stroke", "circle", "ellipse", "mouse_down", "mouse_up",
-})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
@@ -153,27 +148,6 @@ def _forbidden_overlay_reason(goal: str, cmd: ActionCommand, frontmost_app: str)
         "use only real in-app mouse input such as stroke, uncolored circle/ellipse, drag, "
         "mouse_down, and mouse_up. Do not use MiniSkydive overlay pen/marker/label/caption "
         "or colored circle/ellipse."
-    )
-
-
-def is_protected_input_app(app_name: str) -> bool:
-    """判断 App 名称是否属于禁止自动注入鼠标键盘的受保护应用；输入名称字符串，
-    输出布尔值且无副作用，当前覆盖个人微信的中英文名称与 Weixin 标识。"""
-    normalized = re.sub(r"\s+", " ", (app_name or "").strip()).casefold()
-    return normalized in _PROTECTED_INPUT_APP_NAMES
-
-
-def _forbidden_protected_input_reason(cmd: ActionCommand, frontmost_app: str) -> str | None:
-    """保护微信免受合成输入：输入待执行命令与当前前台 App 名，无副作用；
-    仅在微信前台且命令会注入鼠标/键盘输入时返回固定错误，其他情况返回 None。"""
-    if cmd.verb.lower() not in _PROTECTED_INPUT_VERBS:
-        return None
-    if not is_protected_input_app(frontmost_app):
-        return None
-    return (
-        "protected_app_input_blocked: WeChat is protected from synthetic mouse and keyboard input "
-        "to avoid crashes. Do not retry click, drag, scroll, type, press, stroke, or touch actions there. "
-        "Tell the user to perform the WeChat interaction manually or use an official WeChat API."
     )
 
 
@@ -1619,7 +1593,7 @@ class SkyDiveRuntime:
                         command_verb = cmd.verb.lower()
                         frontmost_app = (
                             _frontmost_application_name()
-                            if command_verb in _DRAWING_OVERLAY_VERBS or command_verb in _PROTECTED_INPUT_VERBS
+                            if command_verb in _DRAWING_OVERLAY_VERBS
                             else ""
                         )
                         blocked_command_error = (
@@ -1627,8 +1601,6 @@ class SkyDiveRuntime:
                             if route_decision is not None
                             else _forbidden_overlay_reason(goal, cmd, frontmost_app)
                         )
-                        if blocked_command_error is None:
-                            blocked_command_error = _forbidden_protected_input_reason(cmd, frontmost_app)
                         if (
                             blocked_command_error is None
                             and command_verb == "done"
